@@ -1,6 +1,6 @@
 {
   "name": "dsh-opencode-session",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "DeepSeek Harness plugin: automatically adds a stable per-conversation x-opencode-session header to OpenCode / OpenCode Go provider requests — fixes 400 MissingSessionID and keeps OpenCode's session affinity / prompt-cache routing working.",
   "type": "module",
   "main": "lib/index.js",
@@ -47,6 +47,13 @@
   "homepage": "https://github.com/qxcool/dsh-opencode-session",
   "bugs": {
     "url": "https://github.com/qxcool/dsh-opencode-session/issues"
+  },
+  "dshhub": {
+    "schemaVersion": 1,
+    "displayName": "dsh-opencode-session",
+    "summary": "为 OpenCode 路由注入稳定的会话头；Host-only，不锁定 DSH 版本。",
+    "categories": ["模型", "兼容性"],
+    "surfaces": ["host"]
   },
   "dsh": {
     "bundle": {

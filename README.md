@@ -49,6 +49,12 @@ The startup log shows:
 If you run DSH from a source checkout instead, load it as an overlay:
 `pnpm dsh web --patch ./cordis.patch.yml`.
 
+## Compatibility
+
+This is a Host-only plugin with no DSH version pin and no browser Loader bundle.
+It activates only after the host provides the `llm` service, so DSH UI changes do
+not turn it into a renderer startup dependency.
+
 ## Configuration
 
 The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
