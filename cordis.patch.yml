@@ -1,7 +1,10 @@
 # dsh-opencode-session layer.
 #
-# Adds one host plugin row that attaches `x-opencode-session` to model
-# requests routed to OpenCode / OpenCode Go provider profiles.
+# Adds one host plugin row with two capabilities:
+#   1. attaches `x-opencode-session` to model requests routed to OpenCode /
+#      OpenCode Go provider profiles;
+#   2. registers a built-in OpenCode free-model LLM provider route so the free
+#      models appear in the model selector without editing the profile.
 #
 # Configuration (row `config`, all optional):
 #   providers: [string]  provider route keys to attach the header to.
@@ -21,6 +24,27 @@
 #   debugFile: path      optional: append one JSON line per streamed call that
 #                        receives the header to the given file (handy when the
 #                        process console is not visible).
+#
+#   # ── built-in free-model provider ────────────────────────────────────────
+#   enabled: true|false  register the built-in provider (default true).
+#   route: string        provider route key to register (default 'opencode-free').
+#   displayName: string  provider name in selectors (default 'OpenCode Free').
+#   baseURL: string      endpoint root (default https://opencode.ai/inference/go/v1).
+#                        Use https://opencode.ai/inference/v1 for the anonymous
+#                        Zen free lane (combine with anonymous: true).
+#   apiKeyEnv: string    credential reference resolved on every request
+#                        (default 'OPENCODE_GO_API_KEY').
+#   anonymous: true|false  use the literal `public` bearer when no key is
+#                        configured (default false; needed for the free lane).
+#   models: [string|{id,name,contextWindow,maxTokens}]  static fallback catalog
+#                        used when the endpoint's /models listing fails or is
+#                        empty. Defaults to longcat-2.5-free and hy4-flash-free.
+#   includeAll: true|false  keep paid models in the advertised catalog too
+#                        (default false: only ids ending in '-free').
+#   # Advanced escape hatches (defaults are the verified wire shape):
+#   toolGate: true|false  enforce the free-lane read/shell tool shape (default true).
+#   sessionIdMode: 'auto'|'session-id'|'opencode'  x-opencode-session value policy.
+#   userAgent: string     override the opencode/<channel>/<version>/<client> UA.
 - insert:
     - id: opencode-go-session-header
       name: dsh-opencode-session
@@ -32,3 +56,10 @@
           - opencode-go-anthropic
         mode: session-id
         debug: false
+        enabled: true
+        route: opencode-free
+        displayName: OpenCode Free
+        baseURL: https://opencode.ai/inference/go/v1
+        apiKeyEnv: OPENCODE_GO_API_KEY
+        anonymous: false
+        includeAll: false

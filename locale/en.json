@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "OpenCode Session Header",
-    "description": "Attaches a stable per-conversation x-opencode-session header to OpenCode / OpenCode Go provider requests — fixes 400 MissingSessionID and keeps session affinity / prompt-cache routing working."
+    "title": "OpenCode free models & session header",
+    "description": "Registers a built-in OpenCode free-model provider route so free models appear in the model selector, and attaches a stable per-conversation x-opencode-session header to OpenCode / OpenCode Go provider requests — fixes 400 MissingSessionID and keeps session affinity / prompt-cache routing working."
   }
 }

@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "OpenCode 会话头",
-    "description": "为 OpenCode / OpenCode Go 提供商请求附加稳定的 per-conversation 会话头，修复 400 MissingSessionID，保持会话亲和与提示缓存路由。"
+    "title": "OpenCode 免费模型与会话头",
+    "description": "内置 OpenCode 免费模型 provider 路由，让免费模型直接出现在模型选择器中；同时为 OpenCode / OpenCode Go 提供商请求附加稳定的 per-conversation x-opencode-session 会话头，修复 400 MissingSessionID，保持会话亲和与提示缓存路由。"
   }
 }

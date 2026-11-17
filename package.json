@@ -1,11 +1,12 @@
 {
   "name": "dsh-opencode-session",
-  "version": "0.1.5",
-  "description": "DeepSeek Harness plugin: automatically adds a stable per-conversation x-opencode-session header to OpenCode / OpenCode Go provider requests — fixes 400 MissingSessionID and keeps OpenCode's session affinity / prompt-cache routing working.",
+  "version": "0.2.0",
+  "description": "DeepSeek Harness plugin: adds a stable per-conversation x-opencode-session header to OpenCode / OpenCode Go provider requests (fixes 400 MissingSessionID, keeps session affinity / prompt-cache routing), and registers a built-in OpenCode free-model LLM provider route so free models appear in the model selector without editing the profile.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
+    "./adapter": "./lib/adapter.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },
@@ -19,7 +20,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node tests/test.mjs",
+    "test": "node tests/test.mjs && node tests/adapter.test.mjs",
     "prepublishOnly": "npm test"
   },
   "keywords": [
@@ -30,6 +31,10 @@
     "opencode",
     "opencode-go",
     "opencode-zen",
+    "opencode-free",
+    "free-model",
+    "free-models",
+    "llm-provider",
     "x-opencode-session",
     "missing-session-id",
     "session-affinity",
@@ -51,7 +56,7 @@
   "dshhub": {
     "schemaVersion": 1,
     "displayName": "dsh-opencode-session",
-    "summary": "为 OpenCode 路由注入稳定的会话头；Host-only，不锁定 DSH 版本。",
+    "summary": "注入 OpenCode 会话头，并自带 OpenCode 免费模型 provider；Host-only，不锁定 DSH 版本。",
     "categories": ["模型", "兼容性"],
     "surfaces": ["host"]
   },
