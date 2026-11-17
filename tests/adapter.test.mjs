@@ -1196,6 +1196,52 @@ await check('a model-entitlement refusal is not reported as an auth failure', ()
   for (const cleanup of ctx.cleanups) cleanup()
 }
 
+// ── reasoning effort: omission and self-healing ──────────────────────────────
+
+{
+  const seen = []
+  const server = await startServer((request, res) => {
+    seen.push(request.body)
+    const sent = request.body?.reasoning_effort
+    // Reproduce a Go model that refuses 'none'/'minimal' on its own ladder.
+    if (sent === 'none') {
+      sendJson(res, 400, {
+        error: {
+          type: 'invalid_request_error',
+          message: "Upstream request failed: [invalid_request_error] Model 'iceman-contributor-free' does not support reasoning_effort='none'; supported values: low, medium, high",
+        },
+      })
+      return
+    }
+    sseFrames(res, [textChunk('OK'), finishChunk('stop'), '[DONE]'])
+  })
+  try {
+    const adapter = makeAdapter(server.url)
+    const base = { provider: 'opencode-free', model: 'iceman-contributor-free', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }
+    await collect(adapter.stream({ ...base, reasoningEffort: 'none' }))
+    await check('effort "none" is sent as an omitted field, never the literal', () => {
+      assert.equal('reasoning_effort' in seen.at(-1), false)
+    })
+    await collect(adapter.stream({ ...base, reasoningEffort: 'low' }))
+    await check('a supported effort still travels on the wire', () => {
+      assert.equal(seen.at(-1).reasoning_effort, 'low')
+    })
+    // A ladder the metadata got wrong: the first attempt is refused, the retry
+    // drops the field and succeeds instead of failing the turn.
+    const chunks = await collect(adapter.stream({ ...base, reasoningEffort: 'minimal' }))
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    await check('an unsupported effort is retried once without the field', () => {
+      assert.equal(seen.at(-1).reasoning_effort, 'minimal')
+      const without = server.requests.filter((request) => request.body?.reasoning_effort !== 'minimal')
+      assert.ok(without.length > 0, 'expected a retry without reasoning_effort')
+      assert.equal(finish.reason.kind, 'stop')
+      assert.equal(chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.text).join(''), 'OK')
+    })
+  } finally {
+    await server.close()
+  }
+}
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} test(s) failed`)
   process.exit(1)
