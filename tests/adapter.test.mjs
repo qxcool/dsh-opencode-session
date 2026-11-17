@@ -1170,6 +1170,32 @@ await check('a model-entitlement refusal is not reported as an auth failure', ()
   assert.equal(revokedKey.code, 'AUTH')
 })
 
+// ── channels: one plugin row, several free lanes ─────────────────────────────
+
+{
+  const registered = []
+  const ctx = fakeCtx({
+    registerAdapter(providers, adapter) { registered.push({ providers, adapter }); return Object.assign(() => {}, { replace() {} }) },
+  })
+  plugin.apply(ctx, {
+    modelsDevURL: false,
+    channels: [
+      { route: 'lane-go', baseURL: 'http://example.invalid/go', apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+      { route: 'lane-zen', displayName: 'Zen Free', baseURL: 'http://example.invalid/zen', anonymous: true, modelsDevProviderKeys: ['opencode'] },
+    ],
+  })
+  await check('channels registers every lane under its own route', () => {
+    assert.deepEqual(registered.map((entry) => entry.providers), [['lane-go'], ['lane-zen']])
+  })
+  await check('a channel can be disabled without touching the others', () => {
+    const only = []
+    const quiet = fakeCtx({ registerAdapter(providers, adapter) { only.push(providers); return Object.assign(() => {}, { replace() {} }) } })
+    plugin.apply(quiet, { modelsDevURL: false, enabled: false, channels: [{ route: 'off' }, { route: 'on', enabled: true }] })
+    assert.deepEqual(only, [['on']])
+  })
+  for (const cleanup of ctx.cleanups) cleanup()
+}
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} test(s) failed`)
   process.exit(1)

@@ -27,6 +27,20 @@
 #
 #   # ── built-in free-model provider ────────────────────────────────────────
 #   enabled: true|false  register the built-in provider (default true).
+#   channels: [...]      one entry per free lane (Go and Zen are separate
+#                        channels with separate catalogs). Each entry overrides
+#                        the shared keys below; when `channels` is present it
+#                        replaces the single-route form. Example:
+#                          channels:
+#                            - { route: opencode-free,      # Go lane, your key
+#                                baseURL: https://opencode.ai/inference/go/v1,
+#                                apiKeyEnv: OPENCODE_GO_API_KEY,
+#                                modelsDevProviderKeys: [opencode-go, opencode] }
+#                            - { route: opencode-zen-free,  # anonymous lane
+#                                displayName: OpenCode Zen Free,
+#                                baseURL: https://opencode.ai/inference/openai/v1,
+#                                anonymous: true,
+#                                modelsDevProviderKeys: [opencode] }
 #   route: string        provider route key to register (default 'opencode-free').
 #   displayName: string  provider name in selectors (default 'OpenCode Free').
 #   baseURL: string      endpoint root (default https://opencode.ai/inference/go/v1).

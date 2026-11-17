@@ -120,6 +120,46 @@ endpoint's `/models` is unreliable):
             maxTokens: 65536
 ```
 
+### Two free lanes in one plugin row
+
+The Go endpoint and the anonymous Zen endpoint are **separate channels with
+separate catalogs**, so each advertises its own free models. Register both with
+`channels`:
+
+```yaml
+- insert:
+    - id: opencode-go-session-header
+      name: dsh-opencode-session
+      config:
+        # header injection stays shared
+        providers: [opencode, opencode-go, opencode-go-responses, opencode-go-anthropic]
+        mode: session-id
+        channels:
+          # authenticated Go lane: your key, Go's own catalog
+          - route: opencode-free
+            displayName: OpenCode Free
+            baseURL: https://opencode.ai/inference/go/v1
+            apiKeyEnv: OPENCODE_GO_API_KEY
+            modelsDevProviderKeys: [opencode-go, opencode]
+            excludeModels: [beam-free, iceman-contributor-free]
+          # anonymous Zen lane: no key, Zen's own catalog
+          - route: opencode-zen-free
+            displayName: OpenCode Zen Free
+            baseURL: https://opencode.ai/inference/openai/v1
+            anonymous: true
+            modelsDevProviderKeys: [opencode]
+```
+
+Every key accepted at the top level is also accepted per channel and overrides
+it for that channel only; `enabled: false` on one entry leaves the others
+alone. A channel that omits `route` gets `opencode-free-<n>`.
+
+Both lanes are the same upstream account pool: the anonymous lane's quota is
+per egress IP and can already be spent (it answers `429 FreeUsageLimitError`
+with a `retry-after`), while the Go lane is metered by your plan. Registering
+both does not double your quota; it only lets the selector show everything each
+lane actually serves.
+
 ## Configuration
 
 The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
@@ -145,6 +185,7 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
         # modelsDevURL: false                # disable the metadata fetch
         # excludeModels: [beam-free]         # hide ids the endpoint still lists
         # models: [...]                      # static fallback catalog
+        # channels: [...]                    # one route per free lane (see above)
         # toolGate: true                     # free-lane read/shell tool shape
         # sessionIdMode: auto                # 'auto' | 'session-id' | 'opencode'
         # userAgent: opencode/latest/2.0.26/cli
