@@ -56,9 +56,30 @@ If you run DSH from a source checkout instead, load it as an overlay:
 
 After a restart, the model selector shows a provider group named
 **OpenCode Free** (`opencode-free`) with the free models the endpoint reports.
-The catalog comes from `GET <baseURL>/models` (5 minute cache) and is filtered
-to ids ending in `-free`; when that listing fails or comes back empty, the
-static fallback list is used (`longcat-2.5-free`, `hy4-flash-free` by default).
+Every advertised row carries a **Free** badge.
+
+The catalog is built from two sources:
+
+1. `GET <baseURL>/models` (5 minute cache) — which models the endpoint serves;
+2. `https://models.dev/api.json` (24 hour cache, `opencode-go` then `opencode`
+   sections) — which of them are free, plus their capacities, input modalities
+   and thinking ladders.
+
+**Free-ness is decided by price, not by the name.** A model whose every
+declared price is zero is free; an id ending in `-free` that turns out to be
+priced stays hidden (`longcat-2.5-preview-free` kept its name after being
+retired). When the metadata document is unreachable the `-free` id filter is
+the fallback, then the static table. A failed refresh in either source keeps the
+last good catalog instead of collapsing to the static list.
+
+`modelsDevURL: false` disables the metadata fetch entirely (offline use);
+`excludeModels: [id]` hides a model the endpoint lists but refuses (for
+example `beam-free`, which answers *"not available in your country"*).
+
+A rejection that names the model rather than the credential — free-tier
+refusal, "not included in OpenCode Go", a region lock — arrives in DSH as
+`MODEL_UNSUPPORTED`, so the fix it suggests is switching models, not
+re-entering the key.
 
 Authentication is resolved **per request**, in this order:
 
@@ -121,6 +142,8 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
         apiKeyEnv: OPENCODE_GO_API_KEY
         anonymous: false                     # true -> literal `public` bearer
         includeAll: false                    # true -> keep paid models too
+        # modelsDevURL: false                # disable the metadata fetch
+        # excludeModels: [beam-free]         # hide ids the endpoint still lists
         # models: [...]                      # static fallback catalog
         # toolGate: true                     # free-lane read/shell tool shape
         # sessionIdMode: auto                # 'auto' | 'session-id' | 'opencode'
@@ -156,6 +179,12 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
 - `anonymous` — `true` uses `public` when no key is configured, and switches the
   session-id policy to the official-client shape (see `sessionIdMode`).
 - `models` — static fallback entries (`id` or `{id,name,contextWindow,maxTokens}`).
+- `modelsDevURL` — metadata document used for the free decision, capacities,
+  modalities and thinking ladders. Default `https://models.dev/api.json`;
+  `false` disables the fetch, leaving the `-free` id filter in charge.
+- `excludeModels` — ids to keep out of the advertised catalog, applied to every
+  source. Handler for a model the endpoint lists but refuses for your account or
+  region.
 - `includeAll` — keep paid models in the advertisement as well. Streaming still
   works for any id the route resolves; the catalog filter is only about what the
   selector shows.

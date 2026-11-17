@@ -9,7 +9,14 @@
 
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { createOpenCodeFreeAdapter, DEFAULT_STATIC_MODELS } from '../lib/adapter.js'
+import {
+  createOpenCodeFreeAdapter,
+  DEFAULT_STATIC_MODELS,
+  entryIsFree,
+  failureForHttpStatus,
+  parseModelsDev,
+  reasoningEffortsFromMetadata,
+} from '../lib/adapter.js'
 import plugin from '../lib/index.js'
 
 const failures = []
@@ -92,6 +99,8 @@ function makeAdapter(url, overrides = {}) {
     baseURL: url,
     getApiKey: async () => 'test-key',
     logger: { warn() {}, info() {} },
+    // No network in tests: metadata is exercised by its own dedicated block.
+    modelsDevURL: false,
     ...overrides,
   })
 }
@@ -865,7 +874,7 @@ function fakeCtx({ registerAdapter, credentials, attachments } = {}) {
   })
   const realFetch = globalThis.fetch
   try {
-    plugin.apply(ctx, { providers: ['opencode-go'] })
+    plugin.apply(ctx, { providers: ['opencode-go'], modelsDevURL: false })
     await check('apply registers the built-in provider route', () => {
       assert.equal(registered.length, 1)
       assert.deepEqual(registered[0].providers, ['opencode-free'])
@@ -898,7 +907,7 @@ function fakeCtx({ registerAdapter, credentials, attachments } = {}) {
   try {
     let threw = false
     try {
-      plugin.apply(ctx, {})
+      plugin.apply(ctx, { modelsDevURL: false })
     } catch {
       threw = true
     }
@@ -922,7 +931,7 @@ function fakeCtx({ registerAdapter, credentials, attachments } = {}) {
   })
   const realFetch = globalThis.fetch
   try {
-    plugin.apply(ctx, { enabled: false })
+    plugin.apply(ctx, { enabled: false, modelsDevURL: false })
     await check('enabled: false skips provider registration', () => {
       assert.equal(registered.length, 0)
     })
@@ -946,7 +955,7 @@ function fakeCtx({ registerAdapter, credentials, attachments } = {}) {
       registerAdapter(providers, adapter) { captured = adapter; return Object.assign(() => {}, { replace() {} }) },
       credentials: { async resolve(ref) { return ref === 'OPENCODE_GO_API_KEY' ? { value: 'from-credentials' } : undefined } },
     })
-    plugin.apply(credentialsCtx, { baseURL: server.url })
+    plugin.apply(credentialsCtx, { baseURL: server.url, modelsDevURL: false })
     await captured.listModels('opencode-free')
     await check('credentials service value is used when present', () => {
       assert.equal(server.requests.at(-1).headers.authorization, 'Bearer from-credentials')
@@ -959,7 +968,7 @@ function fakeCtx({ registerAdapter, credentials, attachments } = {}) {
     const envCtx = fakeCtx({
       registerAdapter(providers, adapter) { envAdapter = adapter; return Object.assign(() => {}, { replace() {} }) },
     })
-    plugin.apply(envCtx, { baseURL: server.url })
+    plugin.apply(envCtx, { baseURL: server.url, modelsDevURL: false })
     await envAdapter.listModels('opencode-free')
     await check('process environment is used when the credentials service has no value', () => {
       assert.equal(server.requests.at(-1).headers.authorization, 'Bearer from-env')
@@ -972,7 +981,7 @@ function fakeCtx({ registerAdapter, credentials, attachments } = {}) {
     const anonCtx = fakeCtx({
       registerAdapter(providers, adapter) { anonAdapter = adapter; return Object.assign(() => {}, { replace() {} }) },
     })
-    plugin.apply(anonCtx, { baseURL: server.url, anonymous: true })
+    plugin.apply(anonCtx, { baseURL: server.url, anonymous: true, modelsDevURL: false })
     await anonAdapter.listModels('opencode-free')
     await check('anonymous mode falls back to the literal public key', () => {
       assert.equal(server.requests.at(-1).headers.authorization, 'Bearer public')
@@ -986,6 +995,180 @@ function fakeCtx({ registerAdapter, credentials, attachments } = {}) {
     await server.close()
   }
 }
+
+// ── models.dev metadata: free decision, capacities, thinking ladders ────────
+
+await check('entryIsFree: every declared price must be zero', () => {
+  assert.equal(entryIsFree({ cost: { input: 0, output: 0, cache_read: 0 } }), true)
+  assert.equal(entryIsFree({ cost: [{ input: 0, output: 0 }] }), true)
+  assert.equal(entryIsFree({ cost: { input: 1.5, output: 4.5 } }), false)
+  assert.equal(entryIsFree({ cost: [{ input: 0 }, { input: 2 }] }), false)
+  assert.equal(entryIsFree({}), false)
+  assert.equal(entryIsFree(null), false)
+})
+
+await check('reasoningEffortsFromMetadata: toggle, ladder and no-reasoning shapes', () => {
+  assert.deepEqual(
+    reasoningEffortsFromMetadata({ reasoning: true, reasoning_options: [{ type: 'toggle' }] })
+      .map((effort) => effort.id),
+    ['none', 'high'],
+  )
+  assert.deepEqual(
+    reasoningEffortsFromMetadata({
+      reasoning: true,
+      reasoning_options: [{ type: 'effort', values: ['none', 'high'] }],
+    }).map((effort) => effort.id),
+    ['none', 'high'],
+  )
+  assert.deepEqual(
+    reasoningEffortsFromMetadata({ reasoning: true }).map((effort) => effort.id),
+    ['none', 'low', 'medium', 'high'],
+  )
+  assert.equal(reasoningEffortsFromMetadata({ reasoning: false }), undefined)
+})
+
+await check('parseModelsDev merges sections most-specific first', () => {
+  const doc = {
+    'opencode-go': {
+      models: {
+        'shared-free': { id: 'shared-free', name: 'Go name', reasoning: true, limit: { context: 1000, output: 10 }, cost: { input: 0, output: 0 } },
+      },
+    },
+    opencode: {
+      models: {
+        'shared-free': { id: 'shared-free', name: 'Zen name', limit: { context: 2000, output: 20 }, cost: { input: 1, output: 1 } },
+        'zen-only': { id: 'zen-only', cost: { input: 0, output: 0 } },
+      },
+    },
+  }
+  const merged = parseModelsDev(doc)
+  assert.equal(merged.get('shared-free').name, 'Go name')
+  assert.equal(merged.get('shared-free').contextWindow, 1000)
+  assert.equal(merged.get('shared-free').free, true)
+  assert.equal(merged.get('zen-only').free, true)
+})
+
+// A catalog server that also serves the metadata document.
+{
+  const metadata = {
+    'opencode-go': {
+      models: {
+        // Priced at zero but named without `-free`: the price decides, so this
+        // one is offered (the suffix alone would have dropped it).
+        'priced-zero-model': { id: 'priced-zero-model', name: 'Priced Zero', reasoning: true, reasoning_options: [{ type: 'effort', values: ['none', 'high'] }], limit: { context: 500_000, output: 32_000 }, modalities: { input: ['text'] }, cost: { input: 0, output: 0 } },
+        // Named `-free` but priced: not free, so it stays hidden.
+        'rex-free': { id: 'rex-free', name: 'Rex Free', limit: { context: 999, output: 9 }, cost: { input: 1.5, output: 4.5 } },
+        // No metadata at all: falls back to the id filter (kept).
+        'longcat-2.5-free': { id: 'longcat-2.5-free', name: 'LongCat 2.5 Free', limit: { context: 1_000_000, output: 262_144 }, modalities: { input: ['text', 'image'] }, cost: { input: 0, output: 0 } },
+        // Free, but declares no reasoning: no picker may appear.
+        'plain-free': { id: 'plain-free', name: 'Plain Free', reasoning: false, limit: { context: 128_000, output: 16_000 }, cost: { input: 0, output: 0 } },
+      },
+    },
+  }
+  let failListing = false
+  const server = await startServer((request, res) => {
+    if (request.url === '/models') {
+      if (failListing) {
+        sendJson(res, 503, { error: { message: 'listing unavailable' } })
+        return
+      }
+      sendJson(res, 200, {
+        data: [
+          { id: 'longcat-2.5-free' },
+          { id: 'priced-zero-model', name: 'Remote name' },
+          { id: 'rex-free' },
+          { id: 'plain-free' },
+          { id: 'unknown-paid-model' },
+        ],
+      })
+      return
+    }
+    if (request.url === '/api.json') {
+      sendJson(res, 200, metadata)
+      return
+    }
+    sendJson(res, 404, {})
+  })
+  try {
+    const adapter = makeAdapter(server.url, { modelsDevURL: `${server.url}/api.json` })
+    const models = await adapter.listModels('opencode-free')
+    await check('metadata prices decide free-ness, not the id suffix', () => {
+      assert.deepEqual(models.map((model) => model.id), ['longcat-2.5-free', 'priced-zero-model', 'plain-free'])
+    })
+    await check('metadata supplies capacities the listing omits', () => {
+      const priced = models.find((model) => model.id === 'priced-zero-model')
+      assert.equal(priced.name, 'Remote name')
+      assert.deepEqual(priced.inputModalities, ['text'])
+    })
+    await check('every free model carries a Free badge', () => {
+      for (const model of models) {
+        assert.equal(model.badge?.tone, 'success')
+        assert.equal(typeof model.badge?.text, 'object')
+        assert.equal(model.badge?.text?.en, 'Free')
+      }
+    })
+    const resolved = await adapter.resolveModel('opencode-free', 'priced-zero-model')
+    await check('resolveModel exposes the metadata capacities and thinking ladder', () => {
+      assert.equal(resolved.context.contextWindow, 500_000)
+      assert.equal(resolved.defaultMaxTokens, 32_000)
+      assert.deepEqual(resolved.reasoning?.efforts?.map((effort) => effort.id), ['none', 'high'])
+    })
+    {
+      const filtered = makeAdapter(server.url, {
+        modelsDevURL: server.url + '/api.json',
+        excludeModels: ['plain-free'],
+      })
+      const withoutExcluded = await filtered.listModels('opencode-free')
+      await check('excludeModels keeps an id out of the advertised catalog', () => {
+        assert.deepEqual(withoutExcluded.map((model) => model.id), ['longcat-2.5-free', 'priced-zero-model'])
+      })
+    }
+
+    const plain = await adapter.resolveModel('opencode-free', 'longcat-2.5-free')
+    await check('resolveModel falls back to the static ladder when metadata declares none', () => {
+      assert.deepEqual(plain.reasoning?.efforts?.map((effort) => effort.id), ['none', 'high'])
+      assert.deepEqual(plain.inputModalities, ['text', 'image'])
+    })
+    const unranked = await adapter.resolveModel('opencode-free', 'plain-free')
+    await check('resolveModel omits reasoning when no ladder is declared anywhere', () => {
+      assert.equal(unranked.reasoning, undefined)
+      assert.equal(unranked.context.contextWindow, 128_000)
+    })
+
+    // Last-good: a failed refresh keeps the previous catalog instead of
+    // collapsing back to the static table.
+    {
+      let clock = 0
+      const sticky = makeAdapter(server.url, {
+        modelsDevURL: `${server.url}/api.json`,
+        now: () => clock,
+      })
+      await sticky.listModels('opencode-free')
+      failListing = true
+      clock += 5 * 60_000 + 1
+      const afterFailure = await sticky.listModels('opencode-free')
+      await check('a failed refresh keeps the last good catalog', () => {
+        assert.deepEqual(afterFailure.map((model) => model.id), ['longcat-2.5-free', 'priced-zero-model', 'plain-free'])
+      })
+      failListing = false
+    }
+  } finally {
+    await server.close()
+  }
+}
+
+await check('a model-entitlement refusal is not reported as an auth failure', () => {
+  const refusal = failureForHttpStatus(403, JSON.stringify({ error: { type: 'FreeTierError', message: 'Free tier is unavailable' } }))
+  assert.equal(refusal.code, 'MODEL_UNSUPPORTED')
+  const entitlement = failureForHttpStatus(400, JSON.stringify({ error: { message: "Model x isn't included in OpenCode Go" } }))
+  assert.equal(entitlement.code, 'MODEL_UNSUPPORTED')
+  const region = failureForHttpStatus(403, JSON.stringify({ error: { message: 'This model is not available in your country' } }))
+  assert.equal(region.code, 'MODEL_UNSUPPORTED')
+  const badKey = failureForHttpStatus(401, JSON.stringify({ error: { message: 'Invalid credential' } }))
+  assert.equal(badKey.code, 'AUTH')
+  const revokedKey = failureForHttpStatus(403, JSON.stringify({ error: { message: 'Invalid credential' } }))
+  assert.equal(revokedKey.code, 'AUTH')
+})
 
 if (failures.length > 0) {
   console.error(`\n${failures.length} test(s) failed`)

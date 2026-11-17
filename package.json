@@ -1,6 +1,6 @@
 {
   "name": "dsh-opencode-session",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "DeepSeek Harness plugin: adds a stable per-conversation x-opencode-session header to OpenCode / OpenCode Go provider requests (fixes 400 MissingSessionID, keeps session affinity / prompt-cache routing), and registers a built-in OpenCode free-model LLM provider route so free models appear in the model selector without editing the profile.",
   "type": "module",
   "main": "lib/index.js",

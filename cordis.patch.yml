@@ -40,7 +40,16 @@
 #                        used when the endpoint's /models listing fails or is
 #                        empty. Defaults to longcat-2.5-free and hy4-flash-free.
 #   includeAll: true|false  keep paid models in the advertised catalog too
-#                        (default false: only ids ending in '-free').
+#                        (default false: free models only).
+#   modelsDevURL: string|false  community metadata document that decides what
+#                        is free (every declared price is zero) and supplies
+#                        capacities, modalities and thinking ladders
+#                        (default https://models.dev/api.json). `false` disables
+#                        the fetch, leaving the `-free` id filter as the only
+#                        free decision. A failed fetch keeps the last good copy.
+#   excludeModels: [id]   ids to keep out of the advertised catalog, e.g.
+#                        beam-free (listed but refused as "not available in
+#                        your country").
 #   # Advanced escape hatches (defaults are the verified wire shape):
 #   toolGate: true|false  enforce the free-lane read/shell tool shape (default true).
 #   sessionIdMode: 'auto'|'session-id'|'opencode'  x-opencode-session value policy.
