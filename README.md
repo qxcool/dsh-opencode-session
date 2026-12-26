@@ -12,7 +12,8 @@ Host plugin with three related capabilities:
    **OpenCode / OpenCode Go** provider profiles.
 3. **OpenCode Go account pool** — maintains several API-key credential
    references for existing OpenCode Go routes with sticky round-robin or
-   fill-first selection, per-account health cooldowns and same-request failover.
+   per-request rotation, proactive usage-threshold cooldowns, per-account health
+   cooldowns and same-request failover.
 
 ## Why
 
@@ -212,6 +213,13 @@ only chooses the account and swaps the request's `Authorization` key.
       enabled: true
       providers: [opencode-go, opencode-go-responses, opencode-go-anthropic]
       strategy: round-robin
+      stickySessions: true
+      usageProbe:
+        enabled: true
+        url: https://opencode.ai/zen/go/v1/usage
+        intervalMs: 60000
+        thresholdPercent: 95
+        timeoutMs: 5000
       accounts:
         - id: main
           apiKeyEnv: OPENCODE_GO_API_KEY
@@ -231,9 +239,22 @@ only chooses the account and swaps the request's `Authorization` key.
   your profile uses those split routes. `opencode-free` is not pooled.
 - `strategy` — `round-robin` (default) spreads new conversations across healthy
   accounts and keeps each conversation sticky to its assigned account across
-  turns (bounded LRU affinity, 1024 sessions), preserving prompt-cache
-  affinity. `fill-first` always uses the earliest configured healthy account
-  and moves to the next only while it is cooling.
+  turns (bounded LRU affinity, 1024 sessions), preserving prompt-cache affinity.
+  Set `stickySessions: false` to rotate on every request instead (each request
+  moves to the next healthy account, at the cost of prompt-cache affinity).
+  `fill-first` always uses the earliest configured healthy account and moves to
+  the next only while it is cooling.
+- `usageProbe` — optional proactive quota guard, enabled by default only when
+  this block (or `true`) is present. Before choosing an account, the pool reads
+  the official `GET https://opencode.ai/zen/go/v1/usage` endpoint for each
+  account, cached for `intervalMs` (default 60 s; `timeoutMs` default 5 s). The
+  response's `rolling`, `weekly` and `monthly` meters already report `percent`,
+  `status` and `resetsAt`. An account is cooled until the latest reset among its
+  breached meters when any meter is `rate-limited` (`USAGE_LIMITED`) or reaches
+  `thresholdPercent` (default 95, `USAGE_THRESHOLD`). A later probe that shows
+  the account underneath the threshold releases that guard. A failed probe logs
+  a warning, does not block traffic, keeps any previous reading, and is retried
+  after one interval. The probe uses the raw fetch, so it is not session-patched.
 - Cooldowns — HTTP `429` cools as `RATE_LIMIT`, `402` as `QUOTA`, and a
   credential-level `401`/`403` as `AUTH`. A provider `retry-after` wins; the
   fallback defaults above are clamped to 1 minute … 24 hours. A model-level
@@ -249,11 +270,12 @@ only chooses the account and swaps the request's `Authorization` key.
   `opencode_go_pool_exhausted`, without calling upstream. When no pooled
   credential resolves at all, the original request falls through untouched.
 - Maintenance — each key's current secret is fingerprinted in memory. Changing
-  a stored credential value resets that account's cooldown immediately; state
-  and counters reset when the process restarts. Transitions log
-  `[opencode-go-pool] account "<id>" ...` through the DSH logger. The exported
-  `createOpenCodeGoPool(...).snapshot()` returns secret-free account diagnostics
-  (health, cooldown code/until, attempts, successes, failures).
+  a stored credential value resets that account's cooldown and cached usage
+  immediately; state and counters reset when the process restarts. Transitions
+  log `[opencode-go-pool] account "<id>" ...` through the DSH logger. The
+  exported `createOpenCodeGoPool(...).snapshot()` returns secret-free account
+  diagnostics (health, cooldown code/until, attempts, successes, failures and
+  cached usage meters).
 
 The route's own provider credential (for example `opencode-go`'s configured
 `OPENCODE_GO_API_KEY`) must still resolve once so the built-in adapter reaches
@@ -300,6 +322,13 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
         #   enabled: true
         #   providers: [opencode-go]
         #   strategy: round-robin
+        #   stickySessions: true
+        #   usageProbe:
+        #     enabled: true
+        #     url: https://opencode.ai/zen/go/v1/usage
+        #     intervalMs: 60000
+        #     thresholdPercent: 95
+        #     timeoutMs: 5000
         #   accounts:
         #     - id: main
         #       apiKeyEnv: OPENCODE_GO_API_KEY
@@ -384,7 +413,8 @@ whole `config`, so restate every key).
    carries the header — an existing value always wins).
    When `pool` is configured for the call's route, the same bridge also picks a
    healthy account, overrides `Authorization`, and applies the cooldown/failover
-   rules above.
+   rules above. With `usageProbe` enabled it refreshes the cached Go usage
+   meters before selection, using the raw fetch rather than the patched bridge.
 3. The adapter registers itself with `ctx.llm.registerAdapter([route], adapter)`
    inside a `ctx.effect`. It is a duck-typed `LlmAdapter` (no `@deepseek-ai/*`
    import): `providerInfo`, `providerRetryPolicy`, `imageRequestPricing`,
@@ -458,7 +488,9 @@ hand-built calls), and unrelated fetches pass through untouched.
   `globalThis.fetch` through an `llm/stream` call on a configured route. A
   non-replayable request body is not retried after a failed attempt; model
   listing calls and unrelated fetches keep using the provider's original key.
-  Pool health and stats are process-local, so restart clears them.
+  Pool health, usage cache and stats are process-local, so restart clears them.
+  Usage probing requires network access to the configured usage URL and one
+  request per account per interval.
 - **Attribution trade-off** — provider requests carry the OpenCode client
   User-Agent (required by the free-lane shape gate) rather than the standard
   harness User-Agent. Keep that in mind if you route other traffic through this

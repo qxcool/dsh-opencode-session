@@ -11,10 +11,14 @@ import http from 'node:http'
 import {
   createOpenCodeGoPool,
   fetchWithPool,
+  parseUsageMeters,
   resolvePoolConfig,
   DEFAULT_AUTH_COOLDOWN_MS,
   DEFAULT_QUOTA_COOLDOWN_MS,
   DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+  DEFAULT_USAGE_INTERVAL_MS,
+  DEFAULT_USAGE_THRESHOLD_PERCENT,
+  DEFAULT_USAGE_URL,
   MIN_ACCOUNT_COOLDOWN_MS,
 } from '../lib/pool.js'
 import plugin from '../lib/index.js'
@@ -166,6 +170,8 @@ try {
     assert.equal(resolved.rateLimitCooldownMs, DEFAULT_RATE_LIMIT_COOLDOWN_MS)
     assert.equal(resolved.quotaCooldownMs, DEFAULT_QUOTA_COOLDOWN_MS)
     assert.equal(resolved.authCooldownMs, DEFAULT_AUTH_COOLDOWN_MS)
+    assert.equal(resolved.stickySessions, true)
+    assert.equal(resolved.usageProbe, undefined)
     const custom = resolvePoolConfig({
       providers: ['opencode-go', 'opencode-go-responses'],
       strategy: 'fill-first',
@@ -173,12 +179,30 @@ try {
       rateLimitCooldownMs: 1234,
       quotaCooldownMs: 2345,
       authCooldownMs: 3456,
+      stickySessions: false,
+      usageProbe: { intervalMs: 4321, thresholdPercent: 80 },
     })
     assert.deepEqual([...custom.providers], ['opencode-go', 'opencode-go-responses'])
     assert.equal(custom.strategy, 'fill-first')
     assert.equal(custom.rateLimitCooldownMs, 1234)
     assert.equal(custom.quotaCooldownMs, 2345)
     assert.equal(custom.authCooldownMs, 3456)
+    assert.equal(custom.stickySessions, false)
+    assert.deepEqual(custom.usageProbe, {
+      url: DEFAULT_USAGE_URL,
+      intervalMs: 4321,
+      thresholdPercent: 80,
+      timeoutMs: 5000,
+    })
+    const defaultProbe = resolvePoolConfig({ accounts: ['A'], usageProbe: true })
+    assert.deepEqual(defaultProbe.usageProbe, {
+      url: DEFAULT_USAGE_URL,
+      intervalMs: DEFAULT_USAGE_INTERVAL_MS,
+      thresholdPercent: DEFAULT_USAGE_THRESHOLD_PERCENT,
+      timeoutMs: 5000,
+    })
+    assert.equal(resolvePoolConfig({ accounts: ['A'], usageProbe: { enabled: false } }).usageProbe, undefined)
+    assert.equal(resolvePoolConfig({ accounts: ['A'], usageProbe: { thresholdPercent: 0 } }).usageProbe.thresholdPercent, DEFAULT_USAGE_THRESHOLD_PERCENT)
   })
 
   // ── selection / affinity ────────────────────────────────────────────────
@@ -225,6 +249,22 @@ try {
     })
     const picked = await Promise.all(['a', 'b', 'c', 'd'].map((key) => pool.acquire(key)))
     assert.deepEqual(picked.map((account) => account.id), ['MAIN', 'BACKUP', 'MAIN', 'BACKUP'])
+  })
+
+  await check('stickySessions: false rotates every request even within one session', async () => {
+    const secrets = { MAIN: 'k1', BACKUP: 'k2' }
+    const pool = createOpenCodeGoPool({
+      accounts: ['MAIN', 'BACKUP'],
+      stickySessions: false,
+    }, { getSecret: async (ref) => secrets[ref] })
+    const picked = [
+      await pool.acquire('same-session'),
+      await pool.acquire('same-session'),
+      await pool.acquire('same-session'),
+      await pool.acquire('same-session'),
+    ]
+    assert.deepEqual(picked.map((account) => account.id), ['MAIN', 'BACKUP', 'MAIN', 'BACKUP'])
+    assert.equal(pool.snapshot().stickySessions, false)
   })
 
   await check('missing credentials are skipped without cooling the account', async () => {
@@ -307,6 +347,109 @@ try {
     assert.equal(picked.key, 'new-key')
     assert.equal(pool.snapshot().accounts[0].cooling, false)
     assert.equal(pool.hasCoolingAccount(), false)
+  })
+
+  await check('usage meters parse and proactively cool accounts until the relevant reset', async () => {
+    let clock = 5_000_000
+    let mainMonthly = 96
+    let calls = 0
+    const secrets = { MAIN: 'key-main', BACKUP: 'key-backup' }
+    const usageResponse = (percent) => new Response(JSON.stringify({
+      usage: {
+        rolling: { status: 'ok', percent: 10, resetsAt: new Date(clock + 3_600_000).toISOString() },
+        weekly: { status: 'ok', percent: 40, resetsAt: new Date(clock + 172_800_000).toISOString() },
+        monthly: { status: 'ok', percent, resetsAt: new Date(clock + 86_400_000).toISOString() },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const fetchImpl = async (requestURL, init) => {
+      calls += 1
+      assert.equal(requestURL, 'https://usage.test/zen/go/v1/usage')
+      if (init.headers.authorization === 'Bearer key-main') return usageResponse(mainMonthly)
+      return usageResponse(12)
+    }
+    const pool = createOpenCodeGoPool({
+      strategy: 'fill-first',
+      accounts: ['MAIN', 'BACKUP'],
+      usageProbe: {
+        url: 'https://usage.test/zen/go/v1/usage',
+        intervalMs: 60_000,
+        thresholdPercent: 90,
+      },
+    }, { getSecret: async (ref) => secrets[ref], fetchImpl, now: () => clock })
+
+    const first = await pool.acquire('usage-session')
+    assert.equal(first.id, 'BACKUP')
+    assert.equal(calls, 2)
+    let snap = pool.snapshot()
+    assert.equal(snap.accounts[0].cooling, true)
+    assert.equal(snap.accounts[0].cooldownCode, 'USAGE_THRESHOLD')
+    assert.equal(snap.accounts[0].cooldownUntil, clock + 86_400_000)
+    assert.equal(snap.accounts[0].usage.monthly.percent, 96)
+    assert.equal(snap.accounts[1].cooling, false)
+    assert.equal(snap.accounts[1].usage.monthly.percent, 12)
+    assert.equal(snap.usageProbe.thresholdPercent, 90)
+
+    // Within the poll interval the cached usage is reused and main stays cooling.
+    clock += 30_000
+    assert.equal((await pool.acquire('usage-session-2')).id, 'BACKUP')
+    assert.equal(calls, 2)
+
+    // At the next interval main reports a lower usage again: guard releases it.
+    mainMonthly = 12
+    clock += 30_001
+    assert.equal((await pool.acquire('usage-session-3')).id, 'MAIN')
+    assert.equal(calls, 4)
+    snap = pool.snapshot()
+    assert.equal(snap.accounts[0].cooling, false)
+    assert.equal(snap.accounts[0].cooldownCode, undefined)
+    assert.equal(snap.accounts[0].usage.monthly.percent, 12)
+  })
+
+  await check('usage status rate-limited and multiple breached meters use the latest reset', async () => {
+    const clock = 7_000_000
+    const fetchImpl = async () => new Response(JSON.stringify({
+      usage: {
+        rolling: { status: 'rate-limited', percent: 10, resetsAt: new Date(clock + 3_600_000).toISOString() },
+        weekly: { status: 'ok', percent: 30, resetsAt: new Date(clock + 172_800_000).toISOString() },
+        monthly: { status: 'ok', percent: 95, resetsAt: new Date(clock + 86_400_000).toISOString() },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const pool = createOpenCodeGoPool({
+      accounts: ['MAIN'],
+      usageProbe: { intervalMs: 60_000, thresholdPercent: 90 },
+    }, { getSecret: async () => 'k1', fetchImpl, now: () => clock })
+    assert.equal(await pool.acquire('s'), undefined)
+    const account = pool.snapshot().accounts[0]
+    assert.equal(account.cooling, true)
+    assert.equal(account.cooldownCode, 'USAGE_LIMITED')
+    assert.equal(account.cooldownUntil, clock + 86_400_000)
+    assert.deepEqual(parseUsageMeters({ usage: { rolling: { status: 'ok', percent: 1, resetsAt: 123 } } }), {
+      rolling: { percent: 1, status: 'ok', resetsAt: 123 },
+    })
+    assert.equal(parseUsageMeters({ nope: true }), undefined)
+  })
+
+  await check('a failed usage probe never blocks traffic and backs off for one interval', async () => {
+    let clock = 9_000_000
+    let calls = 0
+    const secrets = { MAIN: 'k1', BACKUP: 'k2' }
+    const fetchImpl = async () => {
+      calls += 1
+      return new Response('unavailable', { status: 503 })
+    }
+    const pool = createOpenCodeGoPool({
+      strategy: 'fill-first',
+      accounts: ['MAIN', 'BACKUP'],
+      usageProbe: { enabled: true, intervalMs: 60_000, thresholdPercent: 90 },
+    }, { getSecret: async (ref) => secrets[ref], fetchImpl, now: () => clock })
+    assert.equal((await pool.acquire('s1')).id, 'MAIN')
+    assert.equal(calls, 2)
+    clock += 10_000
+    assert.equal((await pool.acquire('s2')).id, 'MAIN')
+    assert.equal(calls, 2)
+    clock += 50_001
+    await pool.acquire('s3')
+    assert.equal(calls, 4)
   })
 
   await check('fetchWithPool only retries pre-stream account failures with a replayable body', async () => {
@@ -394,6 +537,57 @@ try {
     assert.equal(presetWave.length, 1)
     assert.equal(presetWave[0].headers['x-opencode-session'], 'preset-value')
     assert.equal(presetWave[0].headers.authorization, 'Bearer key-backup')
+    ctx.dispose()
+  })
+
+  await check('plugin usage probe skips an over-threshold account before sending the chat request', async () => {
+    const secrets = { OPENCODE_GO_API_KEY: 'key-main', OPENCODE_GO_API_KEY_2: 'key-backup' }
+    handler = (request, res) => {
+      if (request.url === '/zen/go/v1/usage') {
+        const isMain = request.headers.authorization === 'Bearer key-main'
+        const now = Date.now()
+        sendJson(res, 200, {
+          usage: {
+            rolling: { status: 'ok', percent: 10, resetsAt: new Date(now + 3_600_000).toISOString() },
+            weekly: { status: 'ok', percent: 20, resetsAt: new Date(now + 172_800_000).toISOString() },
+            monthly: {
+              status: 'ok',
+              percent: isMain ? 99 : 12,
+              resetsAt: new Date(now + 86_400_000).toISOString(),
+            },
+          },
+        })
+        return
+      }
+      sendJson(res, 200, { ok: true, auth: request.headers.authorization })
+    }
+    const ctx = applyPool(secrets, {
+      strategy: 'fill-first',
+      usageProbe: {
+        enabled: true,
+        url: `${url}/zen/go/v1/usage`,
+        intervalMs: 60_000,
+        thresholdPercent: 90,
+      },
+    })
+    const baseline = requests.length
+    const chunks = await drain(ctx.listener()(
+      { provider: 'opencode-go', model: 'm', sessionId: 'session-usage-probe' },
+      modelStream(),
+    ))
+    assert.equal(chunks[0].status, 200)
+    assert.match(chunks[0].text, /key-backup/)
+    const wave = requests.slice(baseline)
+    const probes = wave.filter((request) => request.url === '/zen/go/v1/usage')
+    const chats = wave.filter((request) => request.url === '/chat/completions')
+    assert.equal(probes.length, 2)
+    assert.deepEqual(
+      [...new Set(probes.map((request) => request.headers.authorization))].sort(),
+      ['Bearer key-backup', 'Bearer key-main'],
+    )
+    assert.equal(chats.length, 1)
+    assert.equal(chats[0].headers.authorization, 'Bearer key-backup')
+    assert.equal(chats[0].headers['x-opencode-session'], 'session-usage-probe')
     ctx.dispose()
   })
 

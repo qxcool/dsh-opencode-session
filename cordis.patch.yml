@@ -88,6 +88,19 @@
 #     strategy: round-robin  new conversations alternate across healthy accounts
 #                            and stay sticky per DSH session; or fill-first to
 #                            always prefer the earliest healthy account.
+#     stickySessions: true   set false to rotate every request even inside one
+#                            conversation (trades away prompt-cache affinity).
+#     usageProbe:            optional proactive quota guard, off unless present.
+#       enabled: true|false
+#       url: https://opencode.ai/zen/go/v1/usage
+#       intervalMs: 60000    cache/probe interval per account.
+#       thresholdPercent: 95 cool an account when a meter reaches this percent.
+#       timeoutMs: 5000      probe timeout; a failed probe never blocks traffic.
+#                            Uses rolling/weekly/monthly percent, status and
+#                            resetsAt; a rate-limited status or >= threshold
+#                            cools the account until the latest breached reset
+#                            (USAGE_LIMITED / USAGE_THRESHOLD). A later healthy
+#                            reading releases that guard.
 #     accounts:            string credential ref or { id, apiKeyEnv }. Never put
 #                          a raw key here; each ref resolves per request through
 #                          DSH credentials, then process.env for hot rotation.
