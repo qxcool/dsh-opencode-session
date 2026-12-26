@@ -1,10 +1,12 @@
 # dsh-opencode-session layer.
 #
-# Adds one host plugin row with two capabilities:
+# Adds one host plugin row with these capabilities:
 #   1. attaches `x-opencode-session` to model requests routed to OpenCode /
 #      OpenCode Go provider profiles;
 #   2. registers a built-in OpenCode free-model LLM provider route so the free
-#      models appear in the model selector without editing the profile.
+#      models appear in the model selector without editing the profile;
+#   3. optionally pools multiple OpenCode Go API keys across paid routes and
+#      the authenticated free-model lane, and exposes `/opencode-pool` status.
 #
 # Configuration (row `config`, all optional):
 #   providers: [string]  provider route keys to attach the header to.
@@ -46,8 +48,11 @@
 #   baseURL: string      endpoint root (default https://opencode.ai/inference/go/v1).
 #                        Use https://opencode.ai/inference/v1 for the anonymous
 #                        Zen free lane (combine with anonymous: true).
-#   apiKeyEnv: string    credential reference resolved on every request
-#                        (default 'OPENCODE_GO_API_KEY').
+#   apiKeyEnv: string    credential reference resolved on every request for the
+#                        catalog and non-pooled streams (default
+#                        'OPENCODE_GO_API_KEY'). When this route is listed in
+#                        `pool.providers`, authenticated streaming uses the pool
+#                        accounts instead (failover, rotation, usage guard).
 #   anonymous: true|false  use the literal `public` bearer when no key is
 #                        configured (default false; needed for the free lane).
 #   models: [string|{id,name,contextWindow,maxTokens}]  static fallback catalog
@@ -84,7 +89,9 @@
 #   pool:
 #     enabled: true|false  draw keys for `pool.providers` from `accounts`.
 #     providers: [route]   optional; default [opencode-go]. Add the wire-split
-#                          route keys you use (opencode-go-responses / -anthropic).
+#                          route keys you use (opencode-go-responses / -anthropic)
+#                          and `opencode-free` to pool the authenticated Go free
+#                          lane too. The anonymous Zen lane is never pooled.
 #     strategy: round-robin  new conversations alternate across healthy accounts
 #                            and stay sticky per DSH session; or fill-first to
 #                            always prefer the earliest healthy account.
@@ -121,6 +128,9 @@
 #                          cool or rotate accounts. All accounts cooling returns a
 #                          local 429 (retry-after = earliest recovery, type
 #                          opencode_go_pool_exhausted) without an upstream call.
+#                          Run `/opencode-pool` in DSH to see per-account key
+#                          state, cooldowns, and rolling/weekly/monthly usage;
+#                          `/opencode-pool refresh` forces an immediate probe.
 - insert:
     - id: opencode-go-session-header
       name: dsh-opencode-session

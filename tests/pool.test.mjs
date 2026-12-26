@@ -21,6 +21,7 @@ import {
   DEFAULT_USAGE_URL,
   MIN_ACCOUNT_COOLDOWN_MS,
 } from '../lib/pool.js'
+import { formatPoolStatus } from '../lib/status.js'
 import plugin from '../lib/index.js'
 
 const failures = []
@@ -60,10 +61,21 @@ const server = http.createServer((req, res) => {
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
 const url = `http://127.0.0.1:${server.address().port}`
 
-function fakeCtx(secrets = {}) {
+function fakeCtx(secrets = {}, { withCommands = false } = {}) {
   const listeners = new Map()
+  const adapters = []
+  const commandDefs = []
+  const llm = {
+    registerAdapter(routes, adapter) {
+      adapters.push({ routes: [...routes], adapter })
+      return () => {}
+    },
+  }
   const ctx = {
     cleanups: [],
+    adapters,
+    commandDefs,
+    llm,
     logger: { info() {}, warn() {}, error() {} },
     effect(fn) {
       const cleanup = fn()
@@ -80,13 +92,23 @@ function fakeCtx(secrets = {}) {
       }
     },
     get(name) {
-      if (name !== 'credentials') return undefined
-      return {
-        async resolve(ref) {
-          const value = secrets[ref]
-          return value === undefined ? undefined : { value }
-        },
+      if (name === 'credentials') {
+        return {
+          async resolve(ref) {
+            const value = secrets[ref]
+            return value === undefined ? undefined : { value }
+          },
+        }
       }
+      if (name === 'commands' && withCommands) {
+        return {
+          register(definition) {
+            commandDefs.push(definition)
+            return () => {}
+          },
+        }
+      }
+      return undefined
     },
     listeners,
     dispose() {
@@ -708,6 +730,283 @@ try {
       'Bearer key-main', 'Bearer key-backup',
     ])
     ctx.dispose()
+  })
+
+  // ── built-in free lane + pool maintenance ───────────────────────────────
+
+  function sendSse(res) {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.end([
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'pong' } }] })}`,
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}`,
+      'data: [DONE]',
+      '',
+    ].join('\n\n'))
+  }
+
+  function freeStreamOptions(sessionId) {
+    return {
+      provider: 'opencode-free',
+      model: 'longcat-2.5-free',
+      sessionId,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
+    }
+  }
+
+  await check('free Go lane draws from the pool, fails over, and reports /opencode-pool status', async () => {
+    const secrets = { OPENCODE_GO_API_KEY: 'key-main', OPENCODE_GO_API_KEY_2: 'key-backup' }
+    handler = (request, res) => {
+      if (request.url !== '/chat/completions') {
+        sendJson(res, 500, { error: { message: `unexpected ${request.url}` } })
+        return
+      }
+      if (request.headers.authorization === 'Bearer key-main') {
+        sendJson(res, 429, { error: { message: 'Too many requests' } }, { 'retry-after': '120' })
+        return
+      }
+      if (request.headers.authorization === 'Bearer key-backup') {
+        sendSse(res)
+        return
+      }
+      sendJson(res, 401, { error: { message: 'unexpected auth' } })
+    }
+    const ctx = fakeCtx(secrets, { withCommands: true })
+    plugin.apply(ctx, {
+      enabled: true,
+      baseURL: url,
+      modelsDevURL: false,
+      providers: [],
+      pool: {
+        providers: ['opencode-free'],
+        strategy: 'fill-first',
+        accounts: [
+          { id: 'main', apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+          { id: 'backup', apiKeyEnv: 'OPENCODE_GO_API_KEY_2' },
+        ],
+      },
+    })
+    assert.equal(ctx.adapters.length, 1)
+    assert.deepEqual(ctx.adapters[0].routes, ['opencode-free'])
+    const baseline = requests.length
+    const chunks = await drain(ctx.adapters[0].adapter.stream(freeStreamOptions('free-pool-session')))
+    const finish = chunks.find((chunk) => chunk.type === 'finish')
+    assert.equal(finish.reason.kind, 'stop')
+    assert.ok(chunks.some((chunk) => chunk.type === 'text-delta' && chunk.text === 'pong'))
+    const wave = requests.slice(baseline)
+    assert.deepEqual(wave.map((request) => request.url), ['/chat/completions', '/chat/completions'])
+    assert.deepEqual(wave.map((request) => request.headers.authorization), [
+      'Bearer key-main', 'Bearer key-backup',
+    ])
+    assert.ok(wave.every((request) => request.headers['x-opencode-session'] === 'free-pool-session'))
+    assert.equal(wave[0].raw, wave[1].raw)
+
+    assert.equal(ctx.commandDefs.length, 1)
+    const command = ctx.commandDefs[0]
+    assert.equal(command.name, 'opencode-pool')
+    const result = await command.handler({ rawInput: '' })
+    assert.equal(result.kind, 'success')
+    assert.match(result.text, /OpenCode Go 账号池/)
+    assert.match(result.text, /main \(OPENCODE_GO_API_KEY\) · 冷却中：RATE_LIMIT/)
+    assert.match(result.text, /backup \(OPENCODE_GO_API_KEY_2\) · 可用/)
+    assert.match(result.text, /请求 1 · 成功 1 · 失败 0/)
+    assert.ok(!result.text.includes('key-main') && !result.text.includes('key-backup'))
+    const bad = await command.handler({ rawInput: 'bogus' })
+    assert.equal(bad.kind, 'error')
+    assert.match(bad.text, /\/opencode-pool \[refresh\]/)
+    ctx.dispose()
+  })
+
+  await check('free Go lane respects a usage-probed cooling account before sending', async () => {
+    const secrets = { OPENCODE_GO_API_KEY: 'key-main', OPENCODE_GO_API_KEY_2: 'key-backup' }
+    handler = (request, res) => {
+      if (request.url === '/zen/go/v1/usage') {
+        const isMain = request.headers.authorization === 'Bearer key-main'
+        const now = Date.now()
+        sendJson(res, 200, {
+          usage: {
+            rolling: { status: 'ok', percent: 10, resetsAt: new Date(now + 3_600_000).toISOString() },
+            weekly: { status: 'ok', percent: 20, resetsAt: new Date(now + 172_800_000).toISOString() },
+            monthly: {
+              status: 'ok',
+              percent: isMain ? 97 : 12,
+              resetsAt: new Date(now + 86_400_000).toISOString(),
+            },
+          },
+        })
+        return
+      }
+      if (request.url === '/chat/completions') {
+        assert.equal(request.headers.authorization, 'Bearer key-backup')
+        sendSse(res)
+        return
+      }
+      sendJson(res, 500, { error: { message: `unexpected ${request.url}` } })
+    }
+    const ctx = fakeCtx(secrets)
+    plugin.apply(ctx, {
+      enabled: true,
+      baseURL: url,
+      modelsDevURL: false,
+      providers: [],
+      pool: {
+        providers: ['opencode-free'],
+        strategy: 'fill-first',
+        usageProbe: {
+          enabled: true,
+          url: `${url}/zen/go/v1/usage`,
+          intervalMs: 60_000,
+          thresholdPercent: 90,
+        },
+        accounts: [
+          { id: 'main', apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+          { id: 'backup', apiKeyEnv: 'OPENCODE_GO_API_KEY_2' },
+        ],
+      },
+    })
+    const baseline = requests.length
+    const chunks = await drain(ctx.adapters[0].adapter.stream(freeStreamOptions('free-usage-session')))
+    assert.equal(chunks.find((chunk) => chunk.type === 'finish').reason.kind, 'stop')
+    const wave = requests.slice(baseline)
+    const probes = wave.filter((request) => request.url === '/zen/go/v1/usage')
+    const chats = wave.filter((request) => request.url === '/chat/completions')
+    assert.equal(probes.length, 2)
+    assert.deepEqual(
+      [...new Set(probes.map((request) => request.headers.authorization))].sort(),
+      ['Bearer key-backup', 'Bearer key-main'],
+    )
+    assert.equal(chats.length, 1)
+    assert.equal(chats[0].headers.authorization, 'Bearer key-backup')
+    assert.equal(chats[0].headers['x-opencode-session'], 'free-usage-session')
+    ctx.dispose()
+  })
+
+  await check('anonymous free lane ignores pool.providers and never rotates pooled keys', async () => {
+    const secrets = { OPENCODE_GO_API_KEY: 'key-main', OPENCODE_GO_API_KEY_2: 'key-backup' }
+    handler = (request, res) => {
+      if (request.url !== '/chat/completions') {
+        sendJson(res, 500, { error: { message: `unexpected ${request.url}` } })
+        return
+      }
+      if (request.headers.authorization === 'Bearer key-main') {
+        sendJson(res, 429, { error: { message: 'rate limited' } }, { 'retry-after': '120' })
+        return
+      }
+      if (request.headers.authorization === 'Bearer key-backup') {
+        sendSse(res)
+        return
+      }
+      sendJson(res, 401, { error: { message: 'unexpected auth' } })
+    }
+    const ctx = fakeCtx(secrets)
+    plugin.apply(ctx, {
+      enabled: true,
+      baseURL: url,
+      modelsDevURL: false,
+      anonymous: true,
+      apiKeyEnv: 'OPENCODE_GO_API_KEY',
+      providers: [],
+      pool: {
+        providers: ['opencode-free'],
+        strategy: 'fill-first',
+        accounts: [
+          { id: 'main', apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+          { id: 'backup', apiKeyEnv: 'OPENCODE_GO_API_KEY_2' },
+        ],
+      },
+    })
+    const baseline = requests.length
+    const chunks = await drain(ctx.adapters[0].adapter.stream(freeStreamOptions('anon-session')))
+    assert.equal(chunks.find((chunk) => chunk.type === 'finish').reason.failure.code, 'RATE_LIMIT')
+    const wave = requests.slice(baseline)
+    assert.equal(wave.length, 1)
+    assert.equal(wave[0].headers.authorization, 'Bearer key-main')
+    ctx.dispose()
+  })
+
+  await check('pool refresh reports configured/usage state and resets on a removed credential', async () => {
+    let clock = 11_000_000
+    let fail = false
+    const secrets = { MAIN: 'k1' }
+    const fetchImpl = async () => {
+      if (fail) throw new Error('offline')
+      return new Response(JSON.stringify({
+        usage: {
+          monthly: { status: 'ok', percent: 42, resetsAt: new Date(clock + 86_400_000).toISOString() },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const pool = createOpenCodeGoPool({
+      accounts: ['MAIN'],
+      usageProbe: { intervalMs: 60_000 },
+    }, { getSecret: async (ref) => secrets[ref], fetchImpl, now: () => clock })
+
+    let snap = await pool.refresh()
+    assert.equal(snap.accounts[0].configured, true)
+    assert.equal(snap.accounts[0].usage.monthly.percent, 42)
+    assert.equal(snap.accounts[0].usageErrorAt, undefined)
+
+    fail = true
+    clock += 61_000
+    snap = await pool.refresh(true)
+    assert.equal(snap.accounts[0].usageErrorAt, clock)
+    assert.equal(snap.accounts[0].usage.monthly.percent, 42)
+
+    fail = false
+    delete secrets.MAIN
+    clock += 1_000
+    snap = await pool.refresh()
+    assert.equal(snap.accounts[0].configured, false)
+    assert.equal(snap.accounts[0].usage, undefined)
+    assert.equal(snap.accounts[0].usageCheckedAt, undefined)
+    assert.equal(snap.accounts[0].cooling, false)
+  })
+
+  await check('pool status formatter renders quota windows, cooldowns, missing keys, and no secrets', () => {
+    const now = 12_000_000
+    const snapshot = {
+      strategy: 'round-robin',
+      stickySessions: false,
+      usageProbe: { url: 'https://usage.test', intervalMs: 60_000, thresholdPercent: 95, timeoutMs: 5000 },
+      accounts: [
+        {
+          id: 'main',
+          apiKeyEnv: 'OPENCODE_GO_API_KEY',
+          configured: true,
+          cooling: true,
+          cooldownUntil: now + 86_400_000,
+          cooldownCode: 'USAGE_THRESHOLD',
+          attempts: 3,
+          successes: 2,
+          failures: 1,
+          lastFailureCode: 'RATE_LIMIT',
+          usage: {
+            rolling: { status: 'ok', percent: 10, resetsAt: now + 3_600_000 },
+            weekly: { status: 'ok', percent: 40, resetsAt: now + 172_800_000 },
+            monthly: { status: 'rate-limited', percent: 96, resetsAt: now + 86_400_000 },
+          },
+          usageCheckedAt: now,
+        },
+        {
+          id: 'backup',
+          apiKeyEnv: 'OPENCODE_GO_API_KEY_2',
+          configured: false,
+          cooling: false,
+          attempts: 0,
+          successes: 0,
+          failures: 0,
+        },
+      ],
+    }
+    const text = formatPoolStatus(snapshot, { now, timeZone: 'UTC' })
+    assert.match(text, /round-robin（每次请求轮换）/)
+    assert.match(text, /每 60s，阈值 95%/)
+    assert.match(text, /main \(OPENCODE_GO_API_KEY\) · 冷却中：USAGE_THRESHOLD/)
+    assert.match(text, /5h 滚动 10%/)
+    assert.match(text, /月 96%\/rate-limited/)
+    assert.match(text, /请求 3 · 成功 2 · 失败 1（最近 RATE_LIMIT）/)
+    assert.match(text, /backup \(OPENCODE_GO_API_KEY_2\) · 密钥未配置（跳过）/)
+    assert.match(text, /共 2 个账号：0 可用 · 1 冷却中 · 1 未配置/)
+    assert.ok(!text.includes('sk-') && !text.includes('Bearer'))
   })
 } finally {
   await new Promise((resolve) => server.close(resolve))

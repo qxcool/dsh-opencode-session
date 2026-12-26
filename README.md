@@ -1,7 +1,7 @@
 # dsh-opencode-session
 
 A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH)
-Host plugin with three related capabilities:
+Host plugin with four related capabilities:
 
 1. **Built-in OpenCode free models** — registers an LLM provider route
    (`opencode-free` by default) that advertises and streams OpenCode's free
@@ -11,9 +11,13 @@ Host plugin with three related capabilities:
    per-conversation `x-opencode-session` header on model calls routed to
    **OpenCode / OpenCode Go** provider profiles.
 3. **OpenCode Go account pool** — maintains several API-key credential
-   references for existing OpenCode Go routes with sticky round-robin or
-   per-request rotation, proactive usage-threshold cooldowns, per-account health
-   cooldowns and same-request failover.
+   references for OpenCode Go routes (including the authenticated free-model
+   lane) with sticky round-robin or per-request rotation, proactive
+   usage-threshold cooldowns, per-account health cooldowns and same-request
+   failover.
+4. **Account maintenance report** — `/opencode-pool` shows each account's key
+   state, cooldown, request counters and rolling/weekly/monthly usage;
+   `/opencode-pool refresh` forces a fresh quota probe.
 
 ## Why
 
@@ -131,6 +135,12 @@ The default endpoint is the **authenticated Go route**
 `https://opencode.ai/inference/v1` and set `anonymous: true`; the adapter then
 also presents an official-client-shaped session id, which that lane validates.
 
+When the authenticated free route is listed in `pool.providers` (for example
+`providers: [opencode-go, opencode-free]`), free-model **streams** draw from the
+same account pool as paid routes: rotation, per-account cooldowns, usage guards
+and pre-stream key failover all apply. The `/models` listing keeps using the
+route's `apiKeyEnv` credential. The anonymous Zen lane is never pooled.
+
 ### Minimal configuration
 
 ```yaml
@@ -199,10 +209,13 @@ lane actually serves.
 ## OpenCode Go account pool
 
 The plugin can maintain several OpenCode Go API keys as one resource pool and
-use them for the existing `opencode-go` provider route. It works inside the
-plugin's fetch bridge, so DSH keeps its normal OpenCode Go catalog, protocols
-(Completions, Responses, Anthropic Messages) and model selection; the bridge
-only chooses the account and swaps the request's `Authorization` key.
+use them for existing OpenCode Go provider routes and, when listed in
+`providers`, the built-in authenticated free-model lane. Paid routes work inside
+the plugin's fetch bridge, so DSH keeps its normal OpenCode Go catalog,
+protocols (Completions, Responses, Anthropic Messages) and model selection; the
+bridge only chooses the account and swaps the request's `Authorization` key.
+The built-in free adapter performs the same account selection inside its own
+stream loop.
 
 ```yaml
 - id: opencode-go-session-header
@@ -211,7 +224,7 @@ only chooses the account and swaps the request's `Authorization` key.
     providers: [opencode, opencode-go, opencode-go-responses, opencode-go-anthropic]
     pool:
       enabled: true
-      providers: [opencode-go, opencode-go-responses, opencode-go-anthropic]
+      providers: [opencode-go, opencode-go-responses, opencode-go-anthropic, opencode-free]
       strategy: round-robin
       stickySessions: true
       usageProbe:
@@ -236,7 +249,9 @@ only chooses the account and swaps the request's `Authorization` key.
   needs no restart. Never put the raw key in the plugin config.
 - `providers` — routes whose requests draw from the pool. Default
   `[opencode-go]`. Add `opencode-go-responses` / `opencode-go-anthropic` when
-  your profile uses those split routes. `opencode-free` is not pooled.
+  your profile uses those split routes, and `opencode-free` to pool the
+  authenticated Go free-model lane. The anonymous Zen free lane is never pooled
+  even if its route is listed.
 - `strategy` — `round-robin` (default) spreads new conversations across healthy
   accounts and keeps each conversation sticky to its assigned account across
   turns (bounded LRU affinity, 1024 sessions), preserving prompt-cache affinity.
@@ -265,24 +280,45 @@ only chooses the account and swaps the request's `Authorization` key.
   requests are). An in-band finish error `RATE_LIMIT` / `QUOTA` / `AUTH` also
   cools the account that produced it, so the next call moves to another key.
   `5xx`, transport errors and `400` are left to DSH's normal retry policy.
-- Exhaustion — when every account is cooling, the bridge answers locally with
-  `429`, a `retry-after` for the earliest recovery and error type
-  `opencode_go_pool_exhausted`, without calling upstream. When no pooled
-  credential resolves at all, the original request falls through untouched.
+- Exhaustion — when every account is cooling, the paid-route bridge answers
+  locally with `429`, a `retry-after` for the earliest recovery and error type
+  `opencode_go_pool_exhausted`, without calling upstream. The built-in free
+  adapter ends with a `RATE_LIMIT` failure carrying the earliest recovery time.
+  When no pooled credential resolves at all on a paid route, the original
+  request falls through untouched; on the pooled free route it fails with
+  `MISSING_CREDENTIAL`.
 - Maintenance — each key's current secret is fingerprinted in memory. Changing
   a stored credential value resets that account's cooldown and cached usage
-  immediately; state and counters reset when the process restarts. Transitions
-  log `[opencode-go-pool] account "<id>" ...` through the DSH logger. The
-  exported `createOpenCodeGoPool(...).snapshot()` returns secret-free account
-  diagnostics (health, cooldown code/until, attempts, successes, failures and
-  cached usage meters).
+  immediately; removing a credential clears its cached usage and cooldown and
+  marks it unconfigured. State and counters reset when the process restarts.
+  Transitions log `[opencode-go-pool] account "<id>" ...` through the DSH
+  logger. The exported `createOpenCodeGoPool(...).snapshot()` returns
+  secret-free account diagnostics (configured, health, cooldown code/until,
+  attempts, successes, failures, cached usage meters and usage probe error
+  time), and `pool.refresh(force?)` refreshes those facts on demand.
+
+### Checking keys and usage
+
+Run `/opencode-pool` in DSH for a per-account report: strategy, credential refs,
+whether each key is configured, cooldown code and remaining time, rolling /
+weekly / monthly used percentages with reset times, probe failures, and request
+counts. `/opencode-pool refresh` bypasses the usage cache for an immediate
+probe; without arguments the cached reading is reused while fresh.
+
+The report never prints a key value or bearer token. A missing credential
+reference (for example `OPENCODE_GO_API_KEY_2` before the second key is stored)
+is listed as unconfigured and skipped. This command complements the existing
+`dsh-usage-plus` composer strip: that strip reads the current route's single
+configured credential, while `/opencode-pool` reports every pooled account,
+which is what you need when requests rotate between keys.
 
 The route's own provider credential (for example `opencode-go`'s configured
 `OPENCODE_GO_API_KEY`) must still resolve once so the built-in adapter reaches
 the fetch bridge; the pool then overrides the key per request. Keep that
 reference present and include it in `accounts` if it should also carry traffic.
-Account selection covers inference calls under `llm/stream`; a provider's
-separate `GET /models` listing is not pooled.
+Account selection covers inference calls under `llm/stream` and the built-in
+free adapter's chat streams; a provider's separate `GET /models` listing is not
+pooled.
 
 ## Configuration
 
@@ -320,7 +356,7 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
         # ── OpenCode Go account pool (off until accounts exist) ──
         # pool:
         #   enabled: true
-        #   providers: [opencode-go]
+        #   providers: [opencode-go, opencode-free]   # authenticated Go lanes only
         #   strategy: round-robin
         #   stickySessions: true
         #   usageProbe:
@@ -364,7 +400,9 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
   adapter already owns the route, the plugin warns and skips registration
   (`DUPLICATE_ADAPTER`) instead of failing.
 - `baseURL` — endpoint root; `/models` and `/chat/completions` are appended.
-- `apiKeyEnv` — credential reference resolved before every request.
+- `apiKeyEnv` — credential reference resolved before every request for the
+  catalog and non-pooled streams. When the route is listed in `pool.providers`,
+  authenticated chat streams use the pooled accounts instead.
 - `anonymous` — `true` uses `public` when no key is configured, and switches the
   session-id policy to the official-client shape (see `sessionIdMode`).
 - `models` — static fallback entries (`id` or `{id,name,contextWindow,maxTokens}`).
@@ -415,6 +453,10 @@ whole `config`, so restate every key).
    healthy account, overrides `Authorization`, and applies the cooldown/failover
    rules above. With `usageProbe` enabled it refreshes the cached Go usage
    meters before selection, using the raw fetch rather than the patched bridge.
+   Built-in free lanes are excluded from this fetch bridge: the authenticated
+   Go free adapter selects pool accounts itself so its `x-opencode-project` and
+   authorization stay tied to the same key, while the anonymous Zen lane stays
+   keyless.
 3. The adapter registers itself with `ctx.llm.registerAdapter([route], adapter)`
    inside a `ctx.effect`. It is a duck-typed `LlmAdapter` (no `@deepseek-ai/*`
    import): `providerInfo`, `providerRetryPolicy`, `imageRequestPricing`,
@@ -477,20 +519,23 @@ hand-built calls), and unrelated fetches pass through untouched.
   OpenCode User-Agent, set `userAgent`.
 - **Availability cooldowns** — a model that answered `429`/`402`/a plan refusal
   is hidden from the selector for its window (see *The catalog follows what
-  actually works*). The table lives in the adapter instance, so a restart clears
-  it, and a model hidden for a stale reason returns when its window ends.
-  `hideUnavailable: false` advertises the raw endpoint listing instead.
+  actually works*). On a pooled free route, account-scoped `401`/`402`/`403`/
+  `429` failures cool the account and rotate instead of hiding the model.
+  The table lives in the adapter instance, so a restart clears it, and a model
+  hidden for a stale reason returns when its window ends. `hideUnavailable:
+  false` advertises the raw endpoint listing instead.
 - **Idle streams** — a stream that stalls for `streamIdleTimeoutMs` ends with a
   retryable `TRANSPORT` failure (`ERR_STREAM_IDLE`-style message in
   `failure.message`); raise the value for models that legitimately think for
   longer before their first chunk.
-- **Account pool boundaries** — the pool only rotates requests that reach
-  `globalThis.fetch` through an `llm/stream` call on a configured route. A
-  non-replayable request body is not retried after a failed attempt; model
-  listing calls and unrelated fetches keep using the provider's original key.
-  Pool health, usage cache and stats are process-local, so restart clears them.
-  Usage probing requires network access to the configured usage URL and one
-  request per account per interval.
+- **Account pool boundaries** — external provider routes are pooled through
+  `globalThis.fetch` under an `llm/stream` call; the built-in authenticated free
+  adapter selects accounts inside its own stream loop. A non-replayable request
+  body is not retried after a failed attempt; model listing calls and unrelated
+  fetches keep using the route's original key. Pool health, usage cache and
+  stats are process-local, so restart clears them. Usage probing requires
+  network access to the configured usage URL and one request per account per
+  interval.
 - **Attribution trade-off** — provider requests carry the OpenCode client
   User-Agent (required by the free-lane shape gate) rather than the standard
   harness User-Agent. Keep that in mind if you route other traffic through this
