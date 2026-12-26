@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "OpenCode 模型、会话头与账号池",
-    "description": "提供 OpenCode 会话头注入、自动更新的免费模型通道、Go 模型自动同步和多 Key 账号池。配置入口：插件 → 已安装插件 → dsh-opencode-session。在 DSH 凭据库维护凭据引用（OPENCODE_GO_API_KEY，可选 OPENCODE_GO_API_KEY_2），选择每次请求轮换或会话粘性，启用滚动/周/月用量阈值保护，并可为匿名 Zen 免费模型配置 Go 套餐回退映射。显示入口：输入 /opencode-pool 查看各账号 Key 状态、冷却窗口、请求计数和滚动/周/月用量；/opencode-pool refresh 强制刷新探测。OpenCode 路由的模型请求会带上 x-opencode-session；免费模型目录每 5 分钟刷新，Go 模型列表每 6 小时与上游 /models 同步。限制：免费额度由上游控制（匿名 Zen 按出口 IP 计量）；回退会消耗 Go 套餐额度；模型同步只加入已安装 pi-ai 目录认识的 chat 模型；子代理允许列表仍需手动维护。",
+    "description": "提供 OpenCode 会话头注入、自动更新的免费模型通道、Go 模型自动同步和多 Key 账号池。配置：在 profile 的 opencode-go-session-header 行维护凭据引用（OPENCODE_GO_API_KEY，可选 OPENCODE_GO_API_KEY_2，存于 DSH 凭据库），选择每次请求轮换或会话粘性，启用滚动/周/月用量阈值保护，并可为匿名 Zen 免费模型配置 Go 套餐回退映射。显示：输入 /opencode-pool 查看各账号 Key 状态、冷却窗口、请求计数和滚动/周/月用量；/opencode-pool refresh 强制刷新探测。OpenCode 路由的模型请求会带上 x-opencode-session；免费模型目录每 5 分钟刷新，Go 模型列表每 6 小时与上游 /models 同步。插件 → 已安装插件 → dsh-opencode-session 页面展示本说明与配图。限制：免费额度由上游控制（匿名 Zen 按出口 IP 计量）；回退会消耗 Go 套餐额度；模型同步只加入已安装 pi-ai 目录认识的 chat 模型；子代理允许列表仍需手动维护。",
     "detail": "docs/DETAIL.zh.md"
   }
 }
