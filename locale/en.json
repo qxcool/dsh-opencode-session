@@ -1,6 +1,7 @@
 {
   "meta": {
-    "title": "OpenCode free models & session header",
-    "description": "Registers a built-in OpenCode free-model provider route so free models appear in the model selector, and attaches a stable per-conversation x-opencode-session header to OpenCode / OpenCode Go provider requests — fixes 400 MissingSessionID and keeps session affinity / prompt-cache routing working."
+    "title": "OpenCode models, session header & account pool",
+    "description": "Adds OpenCode session-header injection, auto-updated free-model routes, OpenCode Go model sync, and a multi-key account pool. Configure it in Plugins → Installed plugins → dsh-opencode-session: keep credential references (OPENCODE_GO_API_KEY and optionally OPENCODE_GO_API_KEY_2) in the DSH credential store, choose per-request or sticky rotation, enable usage guards with a rolling/weekly/monthly threshold, and optionally map anonymous Zen free models to Go-plan fallbacks. Run /opencode-pool to see each account's key state, cooldown, request counters and rolling/weekly/monthly usage, or /opencode-pool refresh to force a probe. Model calls to OpenCode routes receive x-opencode-session; free catalogs refresh every 5 minutes, and the Go model list syncs with upstream /models every 6 hours. Limitations: free quotas are controlled upstream (anonymous Zen is metered per egress IP); fallback spends Go-plan quota; model sync only adds chat ids known to the installed pi-ai catalog; subagent allowed-model lists stay manual.",
+    "detail": "docs/DETAIL.md"
   }
 }

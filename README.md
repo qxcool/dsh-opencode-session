@@ -15,6 +15,12 @@ Host plugin for OpenCode:
 - **Usage report** — `/opencode-pool` shows each key's health, reset window and
   rolling / weekly / monthly usage.
 
+![OpenCode model selector, account pool, and usage report](docs/preview.svg)
+
+The plugin page shows this illustration with the title and capability summary
+above; configuration lives in the profile plugin row, while the live account
+report is always available from `/opencode-pool` in chat.
+
 ## Why
 
 Since 2026-09-05 OpenCode's relay requires an `x-opencode-session` header on
@@ -378,6 +384,20 @@ whether each key is configured, cooldown code and remaining time, rolling /
 weekly / monthly used percentages with reset times, probe failures, and request
 counts. `/opencode-pool refresh` bypasses the usage cache for an immediate
 probe; without arguments the cached reading is reused while fresh.
+
+Example report while the optional backup credential is still unset:
+
+```text
+OpenCode Go 账号池 · round-robin（每次请求轮换）
+用量探测：每 60s，阈值 95%（用量为已用百分比；/opencode-pool refresh 强制刷新）
+
+main (OPENCODE_GO_API_KEY) · 可用
+  用量：5h 滚动 4%，重置 2026-12-27 02:54 · 周 20%，重置 2026-12-28 08:00 · 月 84%，重置 2027-01-02 14:49
+
+backup (OPENCODE_GO_API_KEY_2) · 密钥未配置（跳过）
+
+共 2 个账号：1 可用 · 0 冷却中 · 1 未配置
+```
 
 The report never prints a key value or bearer token. A missing credential
 reference (for example `OPENCODE_GO_API_KEY_2` before the second key is stored)

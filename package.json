@@ -1,6 +1,6 @@
 {
   "name": "dsh-opencode-session",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "DeepSeek Harness plugin: OpenCode session header, auto-updated free/Go models, multi-key pooling, usage report, and limit fallback.",
   "type": "module",
   "main": "lib/index.js",
@@ -8,6 +8,7 @@
     ".": "./lib/index.js",
     "./adapter": "./lib/adapter.js",
     "./pool": "./lib/pool.js",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },
@@ -15,6 +16,8 @@
     "lib",
     "cordis.patch.yml",
     "README.md",
+    "icon.svg",
+    "docs",
     "locale/*.json"
   ],
   "engines": {
