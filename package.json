@@ -1,12 +1,12 @@
 {
   "name": "dsh-opencode-session",
-  "version": "0.2.3",
-  "description": "DeepSeek Harness plugin: adds a stable per-conversation x-opencode-session header to OpenCode / OpenCode Go provider requests (fixes 400 MissingSessionID, keeps session affinity / prompt-cache routing), and registers a built-in OpenCode free-model LLM provider route so free models appear in the model selector without editing the profile.",
+  "description": "DeepSeek Harness plugin: adds a stable per-conversation x-opencode-session header to OpenCode / OpenCode Go provider requests (fixes 400 MissingSessionID, keeps session affinity / prompt-cache routing), registers a built-in OpenCode free-model LLM provider route, and pools multiple OpenCode Go accounts with health cooldowns and failover.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
     "./adapter": "./lib/adapter.js",
+    "./pool": "./lib/pool.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },
@@ -20,7 +20,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node tests/test.mjs && node tests/adapter.test.mjs",
+    "test": "node tests/test.mjs && node tests/adapter.test.mjs && node tests/pool.test.mjs",
     "prepublishOnly": "npm test"
   },
   "keywords": [
@@ -39,6 +39,9 @@
     "missing-session-id",
     "session-affinity",
     "prompt-cache",
+    "account-pool",
+    "failover",
+    "resource-pool",
     "llm"
   ],
   "license": "MIT",

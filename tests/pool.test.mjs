@@ -1,0 +1,527 @@
+// Local behavioral tests for the OpenCode Go account pool.
+//
+// Covers config normalization, sticky round-robin / fill-first selection,
+// per-account cooldowns, credential rotation, HTTP failover through the real
+// plugin fetch bridge, SSE error reporting, model-refusal pass-through and
+// missing-credential fallback. No real network access: one local node:http
+// server plays the upstream gateway.
+
+import assert from 'node:assert/strict'
+import http from 'node:http'
+import {
+  createOpenCodeGoPool,
+  fetchWithPool,
+  resolvePoolConfig,
+  DEFAULT_AUTH_COOLDOWN_MS,
+  DEFAULT_QUOTA_COOLDOWN_MS,
+  DEFAULT_RATE_LIMIT_COOLDOWN_MS,
+  MIN_ACCOUNT_COOLDOWN_MS,
+} from '../lib/pool.js'
+import plugin from '../lib/index.js'
+
+const failures = []
+async function check(name, fn) {
+  try {
+    await fn()
+    console.log(`ok - ${name}`)
+  } catch (error) {
+    failures.push({ name, error })
+    console.error(`FAIL - ${name}\n    ${error?.message ?? error}`)
+  }
+}
+
+// ── local upstream ──────────────────────────────────────────────────────────
+
+const requests = []
+let handler = (_request, res) => sendJson(res, 500, { error: { message: 'no handler installed' } })
+
+function sendJson(res, status, payload, headers = {}) {
+  res.writeHead(status, { 'content-type': 'application/json', ...headers })
+  res.end(JSON.stringify(payload))
+}
+
+const server = http.createServer((req, res) => {
+  let raw = ''
+  req.on('data', (chunk) => { raw += chunk })
+  req.on('end', () => {
+    const request = { method: req.method, url: req.url, headers: req.headers, raw }
+    requests.push(request)
+    try {
+      handler(request, res)
+    } catch (error) {
+      sendJson(res, 500, { error: { message: String(error?.message ?? error) } })
+    }
+  })
+})
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+const url = `http://127.0.0.1:${server.address().port}`
+
+function fakeCtx(secrets = {}) {
+  const listeners = new Map()
+  const ctx = {
+    cleanups: [],
+    logger: { info() {}, warn() {}, error() {} },
+    effect(fn) {
+      const cleanup = fn()
+      ctx.cleanups.push(cleanup)
+      return () => cleanup?.()
+    },
+    on(name, listener) {
+      if (!listeners.has(name)) listeners.set(name, [])
+      listeners.get(name).push(listener)
+      return () => {
+        const list = listeners.get(name) ?? []
+        const index = list.indexOf(listener)
+        if (index >= 0) list.splice(index, 1)
+      }
+    },
+    get(name) {
+      if (name !== 'credentials') return undefined
+      return {
+        async resolve(ref) {
+          const value = secrets[ref]
+          return value === undefined ? undefined : { value }
+        },
+      }
+    },
+    listeners,
+    dispose() {
+      for (const cleanup of ctx.cleanups) {
+        try { cleanup?.() } catch { /* test cleanup */ }
+      }
+      ctx.cleanups.length = 0
+    },
+    listener() {
+      return listeners.get('llm/stream')[0]
+    },
+  }
+  return ctx
+}
+
+function poolConfig(overrides = {}) {
+  return {
+    providers: ['opencode-go'],
+    accounts: [
+      { id: 'main', apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+      { id: 'backup', apiKeyEnv: 'OPENCODE_GO_API_KEY_2' },
+    ],
+    ...overrides,
+  }
+}
+
+function applyPool(secrets, poolOverrides = {}) {
+  const ctx = fakeCtx(secrets)
+  plugin.apply(ctx, {
+    providers: ['opencode-go'],
+    enabled: false,
+    pool: poolConfig(poolOverrides),
+  })
+  return ctx
+}
+
+async function drain(iterable) {
+  const chunks = []
+  for await (const chunk of iterable) chunks.push(chunk)
+  return chunks
+}
+
+/** A minimal downstream model stream that performs one fetch and reports it. */
+function modelStream({ headers = {}, body = '{"model":"test","messages":[]}' } = {}) {
+  return async function* () {
+    const response = await fetch(`${url}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer placeholder-provider-key',
+        'content-type': 'application/json',
+        ...headers,
+      },
+      body,
+    })
+    const text = await response.text()
+    yield {
+      type: 'response',
+      status: response.status,
+      retryAfter: response.headers.get('retry-after'),
+      text,
+    }
+  }
+}
+
+try {
+  // ── config normalization ────────────────────────────────────────────────
+
+  await check('pool config accepts shorthand/objects and ignores disabled or empty pools', () => {
+    assert.equal(resolvePoolConfig(undefined), undefined)
+    assert.equal(resolvePoolConfig({ enabled: false, accounts: ['A'] }), undefined)
+    assert.equal(resolvePoolConfig({ accounts: [] }), undefined)
+    const resolved = resolvePoolConfig({
+      accounts: ['A', { id: 'second', apiKeyEnv: 'B' }, 'A', { id: 'bad' }, { id: 'bad2', apiKeyEnv: '' }],
+    })
+    assert.deepEqual(resolved.accounts, [
+      { id: 'A', apiKeyEnv: 'A' },
+      { id: 'second', apiKeyEnv: 'B' },
+    ])
+    assert.deepEqual([...resolved.providers], ['opencode-go'])
+    assert.equal(resolved.strategy, 'round-robin')
+    assert.equal(resolved.rateLimitCooldownMs, DEFAULT_RATE_LIMIT_COOLDOWN_MS)
+    assert.equal(resolved.quotaCooldownMs, DEFAULT_QUOTA_COOLDOWN_MS)
+    assert.equal(resolved.authCooldownMs, DEFAULT_AUTH_COOLDOWN_MS)
+    const custom = resolvePoolConfig({
+      providers: ['opencode-go', 'opencode-go-responses'],
+      strategy: 'fill-first',
+      accounts: ['A'],
+      rateLimitCooldownMs: 1234,
+      quotaCooldownMs: 2345,
+      authCooldownMs: 3456,
+    })
+    assert.deepEqual([...custom.providers], ['opencode-go', 'opencode-go-responses'])
+    assert.equal(custom.strategy, 'fill-first')
+    assert.equal(custom.rateLimitCooldownMs, 1234)
+    assert.equal(custom.quotaCooldownMs, 2345)
+    assert.equal(custom.authCooldownMs, 3456)
+  })
+
+  // ── selection / affinity ────────────────────────────────────────────────
+
+  await check('round-robin spreads new sessions and keeps each session on one account', async () => {
+    const secrets = { MAIN: 'key-main', BACKUP: 'key-backup' }
+    const pool = createOpenCodeGoPool({ accounts: ['MAIN', 'BACKUP'] }, {
+      getSecret: async (ref) => secrets[ref],
+    })
+    const first = await pool.acquire('session-a')
+    const again = await pool.acquire('session-a')
+    const second = await pool.acquire('session-b')
+    const third = await pool.acquire('session-c')
+    const noSession = await pool.acquire(undefined)
+    assert.deepEqual([first.id, again.id, second.id, third.id, noSession.id], [
+      'MAIN', 'MAIN', 'BACKUP', 'MAIN', 'BACKUP',
+    ])
+    assert.equal(first.key, 'key-main')
+    assert.equal(second.key, 'key-backup')
+    const snapshot = pool.snapshot()
+    assert.equal(snapshot.accounts[0].attempts, 3)
+    assert.equal(snapshot.accounts[1].attempts, 2)
+    assert.ok(!JSON.stringify(snapshot).includes('key-main'))
+    assert.ok(!JSON.stringify(snapshot).includes('key-backup'))
+  })
+
+  await check('fill-first prefers the first healthy account, not round-robin', async () => {
+    const pool = createOpenCodeGoPool({
+      strategy: 'fill-first',
+      accounts: ['MAIN', 'BACKUP'],
+    }, { getSecret: async (ref) => ({ MAIN: 'k1', BACKUP: 'k2' })[ref] })
+    assert.equal((await pool.acquire('one')).id, 'MAIN')
+    assert.equal((await pool.acquire('two')).id, 'MAIN')
+    assert.equal((await pool.acquire('three')).id, 'MAIN')
+  })
+
+  await check('concurrent new sessions still alternate accounts', async () => {
+    const secrets = { MAIN: 'k1', BACKUP: 'k2' }
+    const pool = createOpenCodeGoPool({ accounts: ['MAIN', 'BACKUP'] }, {
+      getSecret: async (ref) => {
+        await Promise.resolve()
+        return secrets[ref]
+      },
+    })
+    const picked = await Promise.all(['a', 'b', 'c', 'd'].map((key) => pool.acquire(key)))
+    assert.deepEqual(picked.map((account) => account.id), ['MAIN', 'BACKUP', 'MAIN', 'BACKUP'])
+  })
+
+  await check('missing credentials are skipped without cooling the account', async () => {
+    const secrets = { BACKUP: 'k2' }
+    const pool = createOpenCodeGoPool({
+      strategy: 'fill-first',
+      accounts: ['MAIN', 'BACKUP'],
+    }, { getSecret: async (ref) => secrets[ref] })
+    const picked = await pool.acquire('s')
+    assert.equal(picked.id, 'BACKUP')
+    assert.equal(pool.snapshot().accounts[0].cooling, false)
+    assert.equal(pool.snapshot().accounts[0].attempts, 0)
+  })
+
+  // ── cooldowns / maintenance ─────────────────────────────────────────────
+
+  await check('rate-limit cooldown fails over and expires on time', async () => {
+    let clock = 1_000_000
+    const secrets = { MAIN: 'k1', BACKUP: 'k2' }
+    const pool = createOpenCodeGoPool({
+      strategy: 'fill-first',
+      accounts: ['MAIN', 'BACKUP'],
+      rateLimitCooldownMs: 120_000,
+    }, { getSecret: async (ref) => secrets[ref], now: () => clock })
+    assert.equal((await pool.acquire('s1')).id, 'MAIN')
+    assert.equal(pool.markFailure(0, 'RATE_LIMIT'), true)
+    assert.equal((await pool.acquire('s1')).id, 'BACKUP')
+    const snapshot = pool.snapshot().accounts[0]
+    assert.equal(snapshot.cooling, true)
+    assert.equal(snapshot.cooldownCode, 'RATE_LIMIT')
+    assert.equal(snapshot.cooldownUntil, clock + 120_000)
+    clock += 119_999
+    assert.equal((await pool.acquire('s2')).id, 'BACKUP')
+    clock += 1
+    assert.equal((await pool.acquire('s2')).id, 'MAIN')
+    assert.equal(pool.snapshot().accounts[0].cooling, false)
+  })
+
+  await check('quota and auth fallbacks, retry-after and clamping are honored', async () => {
+    let clock = 2_000_000
+    const secrets = { MAIN: 'k1', BACKUP: 'k2' }
+    const pool = createOpenCodeGoPool({
+      strategy: 'fill-first',
+      accounts: ['MAIN', 'BACKUP'],
+      rateLimitCooldownMs: 120_000,
+      quotaCooldownMs: 300_000,
+      authCooldownMs: 600_000,
+    }, { getSecret: async (ref) => secrets[ref], now: () => clock })
+
+    assert.equal(pool.markFailure(0, 'RATE_LIMIT', 500), true)
+    assert.equal(pool.snapshot().accounts[0].cooldownUntil, clock + MIN_ACCOUNT_COOLDOWN_MS)
+    assert.equal(pool.snapshot().accounts[0].cooldownCode, 'RATE_LIMIT')
+
+    assert.equal(pool.markFailure(1, 'QUOTA'), true)
+    assert.equal(pool.snapshot().accounts[1].cooldownUntil, clock + 300_000)
+    assert.equal(pool.snapshot().accounts[1].cooldownCode, 'QUOTA')
+
+    clock += 300_000
+    assert.equal(pool.markFailure(1, 'AUTH'), true)
+    assert.equal(pool.snapshot().accounts[1].cooldownUntil, clock + 600_000)
+    assert.equal(pool.snapshot().accounts[1].cooldownCode, 'AUTH')
+    assert.equal(pool.snapshot().accounts[1].failures, 2)
+    assert.equal(pool.markFailure(0, 'SERVER'), false)
+    assert.equal(pool.hasCoolingAccount(), true)
+    assert.ok(pool.earliestRecoveryMs() > 0)
+  })
+
+  await check('rotating a credential clears its old cooldown immediately', async () => {
+    let clock = 3_000_000
+    const secrets = { MAIN: 'old-key', BACKUP: 'k2' }
+    const pool = createOpenCodeGoPool({
+      strategy: 'fill-first',
+      accounts: ['MAIN', 'BACKUP'],
+    }, { getSecret: async (ref) => secrets[ref], now: () => clock })
+    assert.equal(pool.markFailure(0, 'AUTH'), true)
+    assert.equal((await pool.acquire('s')).id, 'BACKUP')
+    secrets.MAIN = 'new-key'
+    const picked = await pool.acquire('s')
+    assert.equal(picked.id, 'MAIN')
+    assert.equal(picked.key, 'new-key')
+    assert.equal(pool.snapshot().accounts[0].cooling, false)
+    assert.equal(pool.hasCoolingAccount(), false)
+  })
+
+  await check('fetchWithPool only retries pre-stream account failures with a replayable body', async () => {
+    const calls = []
+    const pool = {
+      async acquire(_sessionKey, exclude) {
+        if (exclude.has(0)) return undefined
+        return { index: 0, id: 'main', key: 'rotated-key' }
+      },
+      markFailure() { return true },
+      markSuccess() {},
+      hasCoolingAccount() { return false },
+      earliestRecoveryMs() { return undefined },
+    }
+    const original = async (_input, init) => {
+      calls.push(init.headers.get('authorization'))
+      return new Response(JSON.stringify({ error: { message: 'quota exhausted' } }), {
+        status: 402,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    const response = await fetchWithPool(
+      original,
+      pool,
+      'http://example.invalid/chat/completions',
+      { method: 'POST', headers: { authorization: 'Bearer provider-key' }, body: '{"stream":true}' },
+      new Headers({ authorization: 'Bearer provider-key' }),
+    )
+    assert.equal(response.status, 402)
+    assert.deepEqual(calls, ['Bearer rotated-key'])
+    assert.match(await response.text(), /quota exhausted/)
+  })
+
+  // ── plugin fetch bridge ────────────────────────────────────────────────
+
+  await check('plugin failover swaps the key, injects the session header, and sticks to the replacement', async () => {
+    const secrets = { OPENCODE_GO_API_KEY: 'key-main', OPENCODE_GO_API_KEY_2: 'key-backup' }
+    handler = (request, res) => {
+      if (request.headers.authorization === 'Bearer key-main') {
+        sendJson(res, 429, { error: { message: 'Too many requests' } }, { 'retry-after': '120' })
+        return
+      }
+      if (request.headers.authorization === 'Bearer key-backup') {
+        sendJson(res, 200, { ok: true, auth: request.headers.authorization })
+        return
+      }
+      sendJson(res, 401, { error: { message: 'unexpected auth' } })
+    }
+    const ctx = applyPool(secrets)
+    const listener = ctx.listener()
+    const baseline = requests.length
+
+    const chunks = await drain(listener(
+      { provider: 'opencode-go', model: 'm', sessionId: 'session-pool-1' },
+      modelStream({ body: '{"model":"m","stream":true}' }),
+    ))
+    assert.equal(chunks[0].status, 200)
+    assert.match(chunks[0].text, /key-backup/)
+    const firstWave = requests.slice(baseline)
+    assert.deepEqual(firstWave.map((request) => request.headers.authorization), [
+      'Bearer key-main', 'Bearer key-backup',
+    ])
+    assert.deepEqual(firstWave.map((request) => request.headers['x-opencode-session']), [
+      'session-pool-1', 'session-pool-1',
+    ])
+    assert.deepEqual(firstWave.map((request) => request.raw), [
+      '{"model":"m","stream":true}', '{"model":"m","stream":true}',
+    ])
+
+    const beforeSecond = requests.length
+    const second = await drain(listener(
+      { provider: 'opencode-go', model: 'm', sessionId: 'session-pool-1' },
+      modelStream(),
+    ))
+    assert.equal(second[0].status, 200)
+    const secondWave = requests.slice(beforeSecond)
+    assert.deepEqual(secondWave.map((request) => request.headers.authorization), ['Bearer key-backup'])
+
+    const beforePreset = requests.length
+    await drain(listener(
+      { provider: 'opencode-go', model: 'm', sessionId: 'session-pool-2' },
+      modelStream({ headers: { 'x-opencode-session': 'preset-value' } }),
+    ))
+    const presetWave = requests.slice(beforePreset)
+    assert.equal(presetWave.length, 1)
+    assert.equal(presetWave[0].headers['x-opencode-session'], 'preset-value')
+    assert.equal(presetWave[0].headers.authorization, 'Bearer key-backup')
+    ctx.dispose()
+  })
+
+  await check('a fully cooling pool returns local 429 without calling upstream', async () => {
+    const secrets = { OPENCODE_GO_API_KEY: 'key-main', OPENCODE_GO_API_KEY_2: 'key-backup' }
+    handler = (_request, res) => {
+      sendJson(res, 429, { error: { message: 'Too many requests' } }, { 'retry-after': '60' })
+    }
+    const ctx = applyPool(secrets)
+    const listener = ctx.listener()
+    const baseline = requests.length
+
+    const first = await drain(listener(
+      { provider: 'opencode-go', model: 'm', sessionId: 'session-cool-1' },
+      modelStream(),
+    ))
+    assert.equal(first[0].status, 429)
+    assert.equal(requests.length - baseline, 2)
+
+    const second = await drain(listener(
+      { provider: 'opencode-go', model: 'm', sessionId: 'session-cool-2' },
+      modelStream(),
+    ))
+    assert.equal(second[0].status, 429)
+    assert.equal(requests.length - baseline, 2)
+    assert.ok(Number(second[0].retryAfter) > 0)
+    const error = JSON.parse(second[0].text).error
+    assert.equal(error.type, 'opencode_go_pool_exhausted')
+    assert.match(error.message, /all accounts are cooling down/)
+    ctx.dispose()
+  })
+
+  await check('a model refusal is returned as-is and does not cool or rotate the account', async () => {
+    const secrets = { OPENCODE_GO_API_KEY: 'key-main', OPENCODE_GO_API_KEY_2: 'key-backup' }
+    handler = (request, res) => {
+      assert.equal(request.headers.authorization, 'Bearer key-main')
+      sendJson(res, 403, { error: { message: 'This model is not included in your plan' } })
+    }
+    const ctx = applyPool(secrets, { strategy: 'fill-first' })
+    const listener = ctx.listener()
+    const baseline = requests.length
+    for (const sessionId of ['refusal-1', 'refusal-2']) {
+      const chunks = await drain(listener(
+        { provider: 'opencode-go', model: 'm', sessionId },
+        modelStream(),
+      ))
+      assert.equal(chunks[0].status, 403)
+      assert.match(chunks[0].text, /not included in your plan/)
+    }
+    assert.equal(requests.length - baseline, 2)
+    ctx.dispose()
+  })
+
+  await check('missing pool credentials fall back to the provider request untouched', async () => {
+    const savedOne = process.env.OPENCODE_GO_API_KEY
+    const savedTwo = process.env.OPENCODE_GO_API_KEY_2
+    delete process.env.OPENCODE_GO_API_KEY
+    delete process.env.OPENCODE_GO_API_KEY_2
+    try {
+      handler = (request, res) => sendJson(res, 200, { ok: true, auth: request.headers.authorization })
+      const ctx = applyPool({})
+      const baseline = requests.length
+      const chunks = await drain(ctx.listener()(
+        { provider: 'opencode-go', model: 'm', sessionId: 'session-no-key' },
+        modelStream(),
+      ))
+      assert.equal(chunks[0].status, 200)
+      const wave = requests.slice(baseline)
+      assert.equal(wave.length, 1)
+      assert.equal(wave[0].headers.authorization, 'Bearer placeholder-provider-key')
+      assert.equal(wave[0].headers['x-opencode-session'], 'session-no-key')
+      ctx.dispose()
+    } finally {
+      if (savedOne !== undefined) process.env.OPENCODE_GO_API_KEY = savedOne
+      if (savedTwo !== undefined) process.env.OPENCODE_GO_API_KEY_2 = savedTwo
+    }
+  })
+
+  await check('an in-band SSE error finish cools the account used for that request', async () => {
+    const secrets = { OPENCODE_GO_API_KEY: 'key-main', OPENCODE_GO_API_KEY_2: 'key-backup' }
+    handler = (request, res) => {
+      if (request.headers.authorization === 'Bearer key-main') {
+        sendJson(res, 200, { error: { code: 'GoUsageLimitError', message: 'quota exhausted' } })
+        return
+      }
+      sendJson(res, 200, { ok: true, auth: request.headers.authorization })
+    }
+    const ctx = applyPool(secrets, { strategy: 'fill-first' })
+    const listener = ctx.listener()
+    const baseline = requests.length
+
+    const inBandStream = async function* () {
+      const response = await fetch(`${url}/chat/completions`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer placeholder', 'content-type': 'application/json' },
+        body: '{}',
+      })
+      const text = await response.text()
+      if (text.includes('GoUsageLimitError')) {
+        yield { type: 'finish', reason: { kind: 'error', failure: { message: 'quota', code: 'QUOTA' } } }
+      } else {
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    }
+    const first = await drain(listener(
+      { provider: 'opencode-go', model: 'm', sessionId: 'session-inband-1' },
+      inBandStream,
+    ))
+    assert.equal(first[0].reason.kind, 'error')
+    assert.deepEqual(requests.slice(baseline).map((request) => request.headers.authorization), ['Bearer key-main'])
+
+    const second = await drain(listener(
+      { provider: 'opencode-go', model: 'm', sessionId: 'session-inband-2' },
+      inBandStream,
+    ))
+    assert.equal(second[0].reason.kind, 'stop')
+    assert.deepEqual(requests.slice(baseline).map((request) => request.headers.authorization), [
+      'Bearer key-main', 'Bearer key-backup',
+    ])
+    ctx.dispose()
+  })
+} finally {
+  await new Promise((resolve) => server.close(resolve))
+}
+
+if (failures.length > 0) {
+  console.error(`\n${failures.length} pool test(s) failed`)
+  process.exitCode = 1
+} else {
+  console.log('\nall pool tests passed')
+}

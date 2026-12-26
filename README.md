@@ -1,7 +1,7 @@
 # dsh-opencode-session
 
 A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH)
-Host plugin with two related capabilities:
+Host plugin with three related capabilities:
 
 1. **Built-in OpenCode free models** — registers an LLM provider route
    (`opencode-free` by default) that advertises and streams OpenCode's free
@@ -10,6 +10,9 @@ Host plugin with two related capabilities:
 2. **`x-opencode-session` header injection** — automatically sends a stable
    per-conversation `x-opencode-session` header on model calls routed to
    **OpenCode / OpenCode Go** provider profiles.
+3. **OpenCode Go account pool** — maintains several API-key credential
+   references for existing OpenCode Go routes with sticky round-robin or
+   fill-first selection, per-account health cooldowns and same-request failover.
 
 ## Why
 
@@ -80,6 +83,38 @@ A rejection that names the model rather than the credential — free-tier
 refusal, "not included in OpenCode Go", a region lock — arrives in DSH as
 `MODEL_UNSUPPORTED`, so the fix it suggests is switching models, not
 re-entering the key.
+
+### The catalog follows what actually works
+
+The endpoint advertises models it will not serve right now: a free lane answers
+`429` with a `retry-after`, and an account-gated id answers `400`/`403` with
+"isn't included in …". Those rows are hidden from the selector until their
+cooldown window ends, so a model pick is a working pick instead of a failed
+first turn:
+
+- `429` (rate limit) → hidden for its `retry-after`; without a usable header,
+  `rateLimitCooldownMs` (default 10 minutes). Cooldowns are floored at 1 minute
+  and capped at 24 hours.
+- `402` (quota) → 30 minutes unless a `retry-after` says otherwise.
+- `MODEL_UNSUPPORTED` (plan/region/entitlement refusal) → 24 hours.
+
+Streaming a cooling model directly still reaches the endpoint and reports the
+real failure — the cooldown only affects what `listModels` advertises. In-band
+SSE errors are classified the same way, so a mid-stream `FreeUsageLimitError`
+also cools the model down. Cooldowns are per process and per route; a restart
+clears them, and `hideUnavailable: false` turns the filtering off entirely.
+
+When a whole lane is cooling down, its rows stay visible with a **Cooling down**
+badge instead of the provider disappearing from the selector. A `429` on
+`GET /models` follows its own `retry-after` too, so a rate-limited listing is not
+re-requested every five minutes.
+
+Both catalog sources are also fetched at most once per TTL even when the
+selector and a model call race each other, and a *failed* `models.dev` fetch
+backs off for 5 minutes instead of suppressing the metadata for a whole day.
+A stream that stops producing chunks for longer than `streamIdleTimeoutMs`
+(default 2 minutes) is aborted with a retryable `TRANSPORT` failure instead of
+hanging the turn.
 
 Authentication is resolved **per request**, in this order:
 
@@ -160,6 +195,73 @@ with a `retry-after`), while the Go lane is metered by your plan. Registering
 both does not double your quota; it only lets the selector show everything each
 lane actually serves.
 
+## OpenCode Go account pool
+
+The plugin can maintain several OpenCode Go API keys as one resource pool and
+use them for the existing `opencode-go` provider route. It works inside the
+plugin's fetch bridge, so DSH keeps its normal OpenCode Go catalog, protocols
+(Completions, Responses, Anthropic Messages) and model selection; the bridge
+only chooses the account and swaps the request's `Authorization` key.
+
+```yaml
+- id: opencode-go-session-header
+  name: dsh-opencode-session
+  config:
+    providers: [opencode, opencode-go, opencode-go-responses, opencode-go-anthropic]
+    pool:
+      enabled: true
+      providers: [opencode-go, opencode-go-responses, opencode-go-anthropic]
+      strategy: round-robin
+      accounts:
+        - id: main
+          apiKeyEnv: OPENCODE_GO_API_KEY
+        - id: backup
+          apiKeyEnv: OPENCODE_GO_API_KEY_2
+      rateLimitCooldownMs: 600000
+      quotaCooldownMs: 1800000
+      authCooldownMs: 86400000
+```
+
+- `accounts` — string shorthand (`OPENCODE_GO_API_KEY_2`) or `{id, apiKeyEnv}`
+  entries. `apiKeyEnv` is a DSH credential reference resolved on every request
+  (credentials service first, then `process.env`), so adding or rotating a key
+  needs no restart. Never put the raw key in the plugin config.
+- `providers` — routes whose requests draw from the pool. Default
+  `[opencode-go]`. Add `opencode-go-responses` / `opencode-go-anthropic` when
+  your profile uses those split routes. `opencode-free` is not pooled.
+- `strategy` — `round-robin` (default) spreads new conversations across healthy
+  accounts and keeps each conversation sticky to its assigned account across
+  turns (bounded LRU affinity, 1024 sessions), preserving prompt-cache
+  affinity. `fill-first` always uses the earliest configured healthy account
+  and moves to the next only while it is cooling.
+- Cooldowns — HTTP `429` cools as `RATE_LIMIT`, `402` as `QUOTA`, and a
+  credential-level `401`/`403` as `AUTH`. A provider `retry-after` wins; the
+  fallback defaults above are clamped to 1 minute … 24 hours. A model-level
+  refusal (for example a 403 saying the model is not included in the plan) is
+  not blamed on the account and neither cools nor rotates it.
+- Failover — a pre-stream `401`/`402`/`403`/`429` on one key retries the same
+  request on the next healthy key when its body is replayable (ordinary JSON
+  requests are). An in-band finish error `RATE_LIMIT` / `QUOTA` / `AUTH` also
+  cools the account that produced it, so the next call moves to another key.
+  `5xx`, transport errors and `400` are left to DSH's normal retry policy.
+- Exhaustion — when every account is cooling, the bridge answers locally with
+  `429`, a `retry-after` for the earliest recovery and error type
+  `opencode_go_pool_exhausted`, without calling upstream. When no pooled
+  credential resolves at all, the original request falls through untouched.
+- Maintenance — each key's current secret is fingerprinted in memory. Changing
+  a stored credential value resets that account's cooldown immediately; state
+  and counters reset when the process restarts. Transitions log
+  `[opencode-go-pool] account "<id>" ...` through the DSH logger. The exported
+  `createOpenCodeGoPool(...).snapshot()` returns secret-free account diagnostics
+  (health, cooldown code/until, attempts, successes, failures).
+
+The route's own provider credential (for example `opencode-go`'s configured
+`OPENCODE_GO_API_KEY`) must still resolve once so the built-in adapter reaches
+the fetch bridge; the pool then overrides the key per request. Keep that
+reference present and include it in `accounts` if it should also carry traffic.
+Account selection covers inference calls under `llm/stream`; a provider's
+separate `GET /models` listing is not pooled.
+
 ## Configuration
 
 The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
@@ -187,8 +289,25 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
         # models: [...]                      # static fallback catalog
         # channels: [...]                    # one route per free lane (see above)
         # toolGate: true                     # free-lane read/shell tool shape
+        # hideUnavailable: true              # hide recently refused models
+        # rateLimitCooldownMs: 600000        # 429 without retry-after
+        # headers: {x-team: platform}        # extra headers, merged last
+        # streamIdleTimeoutMs: 120000        # 0/false disables the idle timeout
         # sessionIdMode: auto                # 'auto' | 'session-id' | 'opencode'
         # userAgent: opencode/latest/2.0.26/cli
+        # ── OpenCode Go account pool (off until accounts exist) ──
+        # pool:
+        #   enabled: true
+        #   providers: [opencode-go]
+        #   strategy: round-robin
+        #   accounts:
+        #     - id: main
+        #       apiKeyEnv: OPENCODE_GO_API_KEY
+        #     - id: backup
+        #       apiKeyEnv: OPENCODE_GO_API_KEY_2
+        #   rateLimitCooldownMs: 600000
+        #   quotaCooldownMs: 1800000
+        #   authCooldownMs: 86400000
 ```
 
 - `providers` — provider route keys whose requests get the injected header. The
@@ -232,6 +351,19 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
 - `toolGate` — enforce the free-lane tool shape: inject the official client's
   `read` and `shell` definitions and rename conflicting caller tools. Default
   `true`; set `false` on an endpoint that rejects the extra definitions.
+- `hideUnavailable` — keep models that recently refused a real request out of
+  the advertised catalog until their cooldown ends. Default `true`; `false`
+  advertises the raw endpoint listing (a model whose last request was a `429`
+  stays visible and pickable).
+- `rateLimitCooldownMs` — fallback cooldown for a `429` that carries no usable
+  `retry-after` (default 10 minutes). Clamped to 1 minute … 24 hours.
+- `headers` — extra request headers merged **last**, so they may override
+  `authorization`, `user-agent` or any OpenCode header. Use it for an account
+  session token, a team/project header or a different client identity; values are
+  never logged.
+- `streamIdleTimeoutMs` — abort a response stream that produced no chunk for that
+  long (default 120000 = 2 minutes; `0` or `false` disables it). The caller's
+  abort signal cannot catch this case, because a stalled socket emits no event.
 - `sessionIdMode` — `auto` (default): authenticated routes send the DSH session
   id verbatim; `anonymous: true` sends an official-client-shaped id derived
   from it. Force `session-id` or `opencode` to override.
@@ -250,11 +382,18 @@ whole `config`, so restate every key).
 2. `globalThis.fetch` is patched once. While such a store is active, the
    outgoing request receives `x-opencode-session: <value>` (unless it already
    carries the header — an existing value always wins).
+   When `pool` is configured for the call's route, the same bridge also picks a
+   healthy account, overrides `Authorization`, and applies the cooldown/failover
+   rules above.
 3. The adapter registers itself with `ctx.llm.registerAdapter([route], adapter)`
    inside a `ctx.effect`. It is a duck-typed `LlmAdapter` (no `@deepseek-ai/*`
    import): `providerInfo`, `providerRetryPolicy`, `imageRequestPricing`,
    `imageRequestTarget`, `listModels`, `resolveModel`, `prepareCall` and
-   `stream`. `stream` posts an OpenAI-style `chat/completions` request
+   `stream`. `listModels` reads the same catalog cache `stream` uses and hides
+   any model whose cooldown window is still in force (see *The catalog follows
+   what actually works*); `resolveModel` loads that cache too, so capacities and
+   thinking ladders stay accurate even before the first listing. `stream` posts
+   an OpenAI-style `chat/completions` request
    (`stream: true`, `stream_options.include_usage`) and translates the SSE
    deltas into DSH `StreamChunk`s:
    - `block-start` / `text-delta` / `block-end` for text,
@@ -306,6 +445,20 @@ hand-built calls), and unrelated fetches pass through untouched.
   definitions). The defaults target that shape. On an endpoint that rejects the
   injected tools, set `toolGate: false`; on an endpoint that rejects the
   OpenCode User-Agent, set `userAgent`.
+- **Availability cooldowns** — a model that answered `429`/`402`/a plan refusal
+  is hidden from the selector for its window (see *The catalog follows what
+  actually works*). The table lives in the adapter instance, so a restart clears
+  it, and a model hidden for a stale reason returns when its window ends.
+  `hideUnavailable: false` advertises the raw endpoint listing instead.
+- **Idle streams** — a stream that stalls for `streamIdleTimeoutMs` ends with a
+  retryable `TRANSPORT` failure (`ERR_STREAM_IDLE`-style message in
+  `failure.message`); raise the value for models that legitimately think for
+  longer before their first chunk.
+- **Account pool boundaries** — the pool only rotates requests that reach
+  `globalThis.fetch` through an `llm/stream` call on a configured route. A
+  non-replayable request body is not retried after a failed attempt; model
+  listing calls and unrelated fetches keep using the provider's original key.
+  Pool health and stats are process-local, so restart clears them.
 - **Attribution trade-off** — provider requests carry the OpenCode client
   User-Agent (required by the free-lane shape gate) rather than the standard
   harness User-Agent. Keep that in mind if you route other traffic through this
@@ -313,8 +466,6 @@ hand-built calls), and unrelated fetches pass through untouched.
 - **Reasoning effort** — the provider does not advertise a reasoning-effort
   menu; a caller-supplied `reasoningEffort` is forwarded as `reasoning_effort`
   only when present.
-- **No idle timeout** — the adapter relies on the caller's abort signal; a
-  stalled upstream stream is not cut off by the plugin.
 - **Tested DSH versions** — the duck-typed adapter surface was verified against
   DSH `0.2.2-rc.3` (`StreamChunk` / `LlmAdapter` / `registerAdapter`). Older
   releases that still use inline `tool-result` blocks are handled by the

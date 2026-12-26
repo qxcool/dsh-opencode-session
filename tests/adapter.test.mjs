@@ -1242,6 +1242,393 @@ await check('a model-entitlement refusal is not reported as an auth failure', ()
   }
 }
 
+// ── availability: a refusing model leaves the catalog until its cooldown ends ─
+//
+// The free lanes advertise more than they will serve: a 429 says "not now", a
+// plan refusal says "not for you". Advertising those rows makes the selector
+// offer a model whose first turn is an error, so listModels hides them for the
+// cooldown window while streaming the model directly still reports the truth.
+
+{
+  const server = await startServer((request, res) => {
+    if (request.url === '/models') {
+      sendJson(res, 200, {
+        data: [
+          { id: 'hy4-flash-free' },
+          { id: 'longcat-2.5-free' },
+          { id: 'iceman-free' },
+        ],
+      })
+      return
+    }
+    if (request.url === '/chat/completions') {
+      const model = request.body?.model
+      if (model === 'longcat-2.5-free') {
+        res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '60' })
+        res.end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'Rate limit exceeded.' } }))
+        return
+      }
+      if (model === 'iceman-free') {
+        sendJson(res, 400, {
+          error: { type: 'server_error', message: "Model iceman-free isn't included in OpenCode Go." },
+        })
+        return
+      }
+      sseFrames(res, [textChunk('ok'), finishChunk('stop'), '[DONE]'])
+      return
+    }
+    sendJson(res, 404, {})
+  })
+  try {
+    let clock = 0
+    const adapter = makeAdapter(server.url, { now: () => clock, hideUnavailable: true })
+    const base = (model) => ({
+      provider: 'opencode-free',
+      model,
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })
+    const before = await adapter.listModels('opencode-free')
+    await check('a healthy lane advertises every free model it lists', () => {
+      assert.deepEqual(before.map((model) => model.id), ['hy4-flash-free', 'longcat-2.5-free', 'iceman-free'])
+    })
+
+    const rateLimited = await collect(adapter.stream(base('longcat-2.5-free')))
+    await check('a 429 hides the model for its retry-after window', async () => {
+      assert.equal((await finishOf(rateLimited)).failure.code, 'RATE_LIMIT')
+      const visible = await adapter.listModels('opencode-free')
+      assert.deepEqual(visible.map((model) => model.id), ['hy4-flash-free', 'iceman-free'])
+    })
+
+    const stillReachable = await collect(adapter.stream(base('longcat-2.5-free')))
+    await check('hiding a model does not block a direct request for it', async () => {
+      assert.equal((await finishOf(stillReachable)).failure.code, 'RATE_LIMIT')
+    })
+
+    const refused = await collect(adapter.stream(base('iceman-free')))
+    await check('a plan refusal hides the model for the long window', async () => {
+      assert.equal((await finishOf(refused)).failure.code, 'MODEL_UNSUPPORTED')
+      const visible = await adapter.listModels('opencode-free')
+      assert.deepEqual(visible.map((model) => model.id), ['hy4-flash-free'])
+    })
+
+    clock += 61_000
+    await check('the rate-limited model returns once its retry-after expires', async () => {
+      const visible = await adapter.listModels('opencode-free')
+      assert.deepEqual(visible.map((model) => model.id), ['hy4-flash-free', 'longcat-2.5-free'])
+      assert.equal(visible.some((model) => model.id === 'iceman-free'), false)
+    })
+
+    clock += 24 * 60 * 60_000
+    await check('the refused model returns after the unsupported window', async () => {
+      const visible = await adapter.listModels('opencode-free')
+      assert.deepEqual(visible.map((model) => model.id), ['hy4-flash-free', 'longcat-2.5-free', 'iceman-free'])
+    })
+
+    const healthy = await collect(adapter.stream(base('hy4-flash-free')))
+    await check('a healthy model keeps streaming normally', () => {
+      assert.deepEqual(assertStreamProtocol(healthy), { kind: 'stop' })
+    })
+  } finally {
+    await server.close()
+  }
+}
+
+{
+  // Escape hatch: a deployment that wants the raw listing keeps it.
+  const server = await startServer((request, res) => {
+    if (request.url === '/models') {
+      sendJson(res, 200, { data: [{ id: 'longcat-2.5-free' }] })
+      return
+    }
+    res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '30' })
+    res.end(JSON.stringify({ error: { message: 'rate limited' } }))
+  })
+  try {
+    const adapter = makeAdapter(server.url, { hideUnavailable: false })
+    await collect(adapter.stream({
+      provider: 'opencode-free',
+      model: 'longcat-2.5-free',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }))
+    const visible = await adapter.listModels('opencode-free')
+    await check('hideUnavailable: false keeps refusing models advertised', () => {
+      assert.deepEqual(visible.map((model) => model.id), ['longcat-2.5-free'])
+    })
+  } finally {
+    await server.close()
+  }
+}
+
+// ── metadata backoff: one failed fetch must not silence models.dev for a day ──
+
+{
+  let apiCalls = 0
+  let modelsCalls = 0
+  let metadataDown = true
+  const server = await startServer((request, res) => {
+    if (request.url === '/models') {
+      modelsCalls += 1
+      sendJson(res, 200, {
+        data: [{ id: 'hy4-flash-free' }, { id: 'price-free-model' }, { id: 'priced-model' }],
+      })
+      return
+    }
+    if (request.url === '/api.json') {
+      apiCalls += 1
+      if (metadataDown) {
+        sendJson(res, 503, { error: { message: 'metadata down' } })
+        return
+      }
+      sendJson(res, 200, {
+        'opencode-go': {
+          models: {
+            'price-free-model': { id: 'price-free-model', name: 'Price Free', cost: { input: 0, output: 0 } },
+            'priced-model': { id: 'priced-model', name: 'Priced', cost: { input: 1, output: 2 } },
+          },
+        },
+      })
+      return
+    }
+    sendJson(res, 404, {})
+  })
+  try {
+    let clock = 0
+    const adapter = makeAdapter(server.url, {
+      modelsDevURL: `${server.url}/api.json`,
+      now: () => clock,
+    })
+    const first = await adapter.listModels('opencode-free')
+    await check('a metadata outage falls back to the id filter', () => {
+      assert.deepEqual(first.map((model) => model.id), ['hy4-flash-free'])
+      assert.equal(apiCalls, 1)
+    })
+
+    metadataDown = false
+    clock += 5 * 60_000 + 1
+    const second = await adapter.listModels('opencode-free')
+    await check('the metadata document is retried after the short backoff', () => {
+      assert.equal(apiCalls, 2)
+      assert.equal(modelsCalls, 2)
+      // The retry actually applied the price metadata: a model with no `-free`
+      // suffix became visible because its price is zero.
+      assert.deepEqual(second.map((model) => model.id), ['hy4-flash-free', 'price-free-model'])
+    })
+
+    clock += 1_000
+    await adapter.listModels('opencode-free')
+    await check('the refreshed metadata is cached, not refetched per call', () => {
+      assert.equal(apiCalls, 2)
+      assert.equal(modelsCalls, 2)
+    })
+  } finally {
+    await server.close()
+  }
+}
+
+// ── single-flight: the selector opening during a model call fetches once ─────
+
+{
+  let modelsCalls = 0
+  const server = await startServer((request, res) => {
+    if (request.url === '/models') {
+      modelsCalls += 1
+      setTimeout(() => {
+        if (res.writableEnded) return
+        sendJson(res, 200, { data: [{ id: 'longcat-2.5-free' }, { id: 'hy4-flash-free' }] })
+      }, 60)
+      return
+    }
+    sendJson(res, 404, {})
+  })
+  try {
+    const adapter = makeAdapter(server.url)
+    const [a, b, c] = await Promise.all([
+      adapter.listModels('opencode-free'),
+      adapter.listModels('opencode-free'),
+      adapter.listModels('opencode-free'),
+    ])
+    await check('concurrent listings share a single catalog request', () => {
+      assert.equal(modelsCalls, 1)
+      assert.deepEqual(a.map((model) => model.id), ['longcat-2.5-free', 'hy4-flash-free'])
+      assert.deepEqual(b.map((model) => model.id), a.map((model) => model.id))
+      assert.deepEqual(c.map((model) => model.id), a.map((model) => model.id))
+    })
+  } finally {
+    await server.close()
+  }
+}
+
+// ── resolveModel before any listing reads the live catalog ──────────────────
+
+{
+  const server = await startServer((request, res) => {
+    if (request.url === '/models') {
+      sendJson(res, 200, { data: [{ id: 'longcat-2.5-free' }] })
+      return
+    }
+    if (request.url === '/api.json') {
+      sendJson(res, 200, {
+        'opencode-go': {
+          models: {
+            'longcat-2.5-free': {
+              id: 'longcat-2.5-free',
+              name: 'LongCat 2.5 Free',
+              reasoning: true,
+              reasoning_options: [{ type: 'effort', values: ['none', 'high'] }],
+              limit: { context: 900_000, output: 100_000 },
+              modalities: { input: ['text', 'image'] },
+              cost: { input: 0, output: 0 },
+            },
+          },
+        },
+      })
+      return
+    }
+    sendJson(res, 404, {})
+  })
+  try {
+    const adapter = makeAdapter(server.url, { modelsDevURL: `${server.url}/api.json` })
+    const resolved = await adapter.resolveModel('opencode-free', 'longcat-2.5-free')
+    await check('resolveModel learns catalog capacities before any listing', () => {
+      assert.equal(resolved.context.contextWindow, 900_000)
+      assert.equal(resolved.defaultMaxTokens, 100_000)
+      assert.deepEqual(resolved.reasoning?.efforts?.map((effort) => effort.id), ['none', 'high'])
+    })
+  } finally {
+    await server.close()
+  }
+}
+
+// ── idle timeout: a stalled upstream becomes a retryable failure ─────────────
+
+{
+  const server = await startServer((request, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(`data: ${JSON.stringify(textChunk('partial'))}\n\n`)
+    // Deliberately never end: the adapter has to time the stall out itself.
+  })
+  try {
+    const adapter = makeAdapter(server.url, { streamIdleTimeoutMs: 200 })
+    const startedAt = Date.now()
+    const chunks = await collect(adapter.stream({
+      provider: 'opencode-free',
+      model: 'longcat-2.5-free',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }))
+    const reason = await finishOf(chunks)
+    await check('a stalled stream fails with a retryable transport error', () => {
+      assert.equal(reason.kind, 'error')
+      assert.equal(reason.failure.code, 'TRANSPORT')
+      assert.match(reason.failure.message, /no data from the stream/)
+      assert.ok(Date.now() - startedAt < 1_500, 'the idle timeout did not fire promptly')
+    })
+  } finally {
+    await server.close()
+  }
+}
+
+// ── extra headers: deployment-supplied identity / account token ──────────────
+
+{
+  const server = await startServer((request, res) => {
+    if (request.url === '/models') {
+      sendJson(res, 200, { data: [{ id: 'longcat-2.5-free' }] })
+      return
+    }
+    sseFrames(res, [textChunk('ok'), finishChunk('stop'), '[DONE]'])
+  })
+  try {
+    const adapter = makeAdapter(server.url, {
+      headers: {
+        'x-team': 'platform',
+        authorization: 'Bearer account-token',
+        'user-agent': 'opencode/latest/2.0.31/cli',
+      },
+    })
+    await collect(adapter.stream({
+      provider: 'opencode-free',
+      model: 'longcat-2.5-free',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }))
+    const headers = server.requests.find((request) => request.url === '/chat/completions').headers
+    await check('configured headers are sent and may override the defaults', () => {
+      assert.equal(headers['x-team'], 'platform')
+      assert.equal(headers.authorization, 'Bearer account-token')
+      assert.equal(headers['user-agent'], 'opencode/latest/2.0.31/cli')
+    })
+  } finally {
+    await server.close()
+  }
+}
+
+// ── an all-cooling catalog stays visible instead of disappearing ─────────────
+
+{
+  const server = await startServer((request, res) => {
+    if (request.url === '/models') {
+      sendJson(res, 200, { data: [{ id: 'longcat-2.5-free' }] })
+      return
+    }
+    res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '120' })
+    res.end(JSON.stringify({ error: { message: 'rate limited' } }))
+  })
+  try {
+    const adapter = makeAdapter(server.url)
+    await collect(adapter.stream({
+      provider: 'opencode-free',
+      model: 'longcat-2.5-free',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }))
+    const models = await adapter.listModels('opencode-free')
+    await check('a fully cooling lane is labelled, never an empty list', () => {
+      assert.equal(models.length, 1)
+      assert.equal(models[0].id, 'longcat-2.5-free')
+      assert.equal(models[0].badge?.text?.en, 'Cooling down')
+      assert.equal(models[0].badge?.text?.zh, '冷却中')
+    })
+  } finally {
+    await server.close()
+  }
+}
+
+// ── a rate-limited /models listing is not re-requested every TTL ─────────────
+
+{
+  let modelsCalls = 0
+  const server = await startServer((request, res) => {
+    if (request.url === '/models') {
+      modelsCalls += 1
+      res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '600' })
+      res.end(JSON.stringify({ error: { message: 'listing rate limited' } }))
+      return
+    }
+    sendJson(res, 404, {})
+  })
+  try {
+    let clock = 0
+    const adapter = makeAdapter(server.url, { now: () => clock, models: ['longcat-2.5-free'] })
+    const first = await adapter.listModels('opencode-free')
+    await check('a 429 listing falls back to the static catalog', () => {
+      assert.deepEqual(first.map((model) => model.id), ['longcat-2.5-free'])
+      assert.equal(modelsCalls, 1)
+    })
+
+    clock += 5 * 60_000 + 1
+    await adapter.listModels('opencode-free')
+    await check('the listing retry-after extends the cache instead of refreshing', () => {
+      assert.equal(modelsCalls, 1)
+    })
+
+    clock += 10 * 60_000
+    await adapter.listModels('opencode-free')
+    await check('the listing is retried once the retry-after has passed', () => {
+      assert.equal(modelsCalls, 2)
+    })
+  } finally {
+    await server.close()
+  }
+}
+
 if (failures.length > 0) {
   console.error(`\n${failures.length} test(s) failed`)
   process.exit(1)
