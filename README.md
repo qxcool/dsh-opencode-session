@@ -1,23 +1,16 @@
 # dsh-opencode-session
 
 A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (DSH)
-Host plugin with four related capabilities:
+Host plugin for OpenCode:
 
-1. **Built-in OpenCode free models** — registers an LLM provider route
-   (`opencode-free` by default) that advertises and streams OpenCode's free
-   models, so they appear in DSH's model selector **without editing the
-   profile**.
-2. **`x-opencode-session` header injection** — automatically sends a stable
-   per-conversation `x-opencode-session` header on model calls routed to
-   **OpenCode / OpenCode Go** provider profiles.
-3. **OpenCode Go account pool** — maintains several API-key credential
-   references for OpenCode Go routes (including the authenticated free-model
-   lane) with sticky round-robin or per-request rotation, proactive
-   usage-threshold cooldowns, per-account health cooldowns and same-request
-   failover.
-4. **Account maintenance report** — `/opencode-pool` shows each account's key
-   state, cooldown, request counters and rolling/weekly/monthly usage;
-   `/opencode-pool refresh` forces a fresh quota probe.
+- **Session header** — injects `x-opencode-session`, fixing `400 MissingSessionID`
+  and keeping session affinity and prompt-cache routing stable.
+- **Free models** — built-in `opencode-free` and `opencode-zen-free` routes, with
+  mapped Go-plan fallback when the anonymous free quota is spent.
+- **Multi-key pool** — rotates OpenCode Go API keys with cooldowns, proactive
+  usage guards and same-request failover.
+- **Usage report** — `/opencode-pool` shows each key's health, reset window and
+  rolling / weekly / monthly usage.
 
 ## Why
 
