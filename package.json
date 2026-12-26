@@ -1,7 +1,6 @@
 {
   "name": "dsh-opencode-session",
-  "version": "0.5.0",
-  "description": "DeepSeek Harness plugin: adds a stable per-conversation x-opencode-session header to OpenCode / OpenCode Go provider requests (fixes 400 MissingSessionID, keeps session affinity / prompt-cache routing), registers a built-in OpenCode free-model LLM provider route, pools multiple OpenCode Go accounts across paid routes and the authenticated free lane with rotation, usage guards, cooldowns and failover, and exposes a /opencode-pool usage report.",
+  "description": "DeepSeek Harness plugin: adds a stable per-conversation x-opencode-session header to OpenCode / OpenCode Go provider requests (fixes 400 MissingSessionID, keeps session affinity / prompt-cache routing), registers built-in OpenCode free-model LLM provider routes with per-egress-IP limit fallback to mapped Go-plan models, pools multiple OpenCode Go accounts across paid routes and the authenticated free lane with rotation, usage guards, cooldowns and failover, and exposes a /opencode-pool usage report.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

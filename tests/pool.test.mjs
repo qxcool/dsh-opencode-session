@@ -923,6 +923,102 @@ try {
     ctx.dispose()
   })
 
+  await check('a free-limit 429 falls back to a mapped Go model and cools the anonymous lane', async () => {
+    const secrets = { OPENCODE_GO_API_KEY: 'key-main', OPENCODE_GO_API_KEY_2: 'key-backup' }
+    const freeLimitBody = {
+      type: 'error',
+      error: {
+        type: 'FreeUsageLimitError',
+        message: 'Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going.',
+      },
+    }
+    handler = (request, res) => {
+      if (request.url === '/zen/chat/completions') {
+        sendJson(res, 429, freeLimitBody, { 'retry-after': '120' })
+        return
+      }
+      if (request.url === '/go/chat/completions') {
+        sendSse(res)
+        return
+      }
+      if (request.url === '/zen/models') {
+        sendJson(res, 200, {
+          data: [
+            { id: 'deepseek-v4.1-flash-free' },
+            { id: 'mimo-v2.6-flash-free' },
+            { id: 'nemotron-3.5-free' },
+          ],
+        })
+        return
+      }
+      sendJson(res, 404, { error: { message: `unexpected ${request.url}` } })
+    }
+    const ctx = fakeCtx(secrets)
+    plugin.apply(ctx, {
+      enabled: true,
+      providers: [],
+      channels: [{
+        route: 'opencode-zen-free',
+        displayName: 'OpenCode Zen Free',
+        baseURL: `${url}/zen`,
+        fallbackBaseURL: `${url}/go`,
+        fallbackModels: {
+          'deepseek-v4.1-flash-free': 'deepseek-v4.1-flash',
+          'mimo-v2.6-flash-free': 'mimo-v2.6-flash',
+        },
+        anonymous: true,
+        apiKeyEnv: 'OPENCODE_GO_API_KEY',
+        modelsDevURL: false,
+      }],
+      pool: {
+        providers: ['opencode-go'],
+        accounts: [
+          { id: 'main', apiKeyEnv: 'OPENCODE_GO_API_KEY' },
+          { id: 'backup', apiKeyEnv: 'OPENCODE_GO_API_KEY_2' },
+        ],
+      },
+    })
+    const adapter = ctx.adapters[0].adapter
+    const baseline = requests.length
+    const model = 'deepseek-v4.1-flash-free'
+    const first = await drain(adapter.stream({ ...freeStreamOptions('free-fallback-session'), model }))
+    assert.equal(first.find((chunk) => chunk.type === 'finish').reason.kind, 'stop')
+    const firstWave = requests.slice(baseline)
+    assert.deepEqual(firstWave.map((request) => request.url), ['/zen/chat/completions', '/go/chat/completions'])
+    assert.deepEqual(firstWave.map((request) => request.headers.authorization), [
+      'Bearer key-main', 'Bearer key-main',
+    ])
+    assert.match(firstWave[0].headers['x-opencode-session'], /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/)
+    assert.equal(firstWave[1].headers['x-opencode-session'], 'free-fallback-session')
+    assert.equal(JSON.parse(firstWave[1].raw).model, 'deepseek-v4.1-flash')
+    assert.equal(JSON.parse(firstWave[0].raw).model, model)
+
+    // While the lane is cooling, the mapped model skips the exhausted free lane.
+    const secondBaseline = requests.length
+    const second = await drain(adapter.stream({
+      ...freeStreamOptions('free-fallback-session-2'),
+      model,
+    }))
+    assert.equal(second.find((chunk) => chunk.type === 'finish').reason.kind, 'stop')
+    assert.deepEqual(requests.slice(secondBaseline).map((request) => request.url), ['/go/chat/completions'])
+
+    // An unmapped free model is refused locally instead of hitting the wall.
+    const thirdBaseline = requests.length
+    const third = await drain(adapter.stream({
+      ...freeStreamOptions('free-fallback-session-3'),
+      model: 'nemotron-3.5-free',
+    }))
+    const thirdFailure = third.find((chunk) => chunk.type === 'finish').reason.failure
+    assert.equal(thirdFailure.code, 'RATE_LIMIT')
+    assert.match(thirdFailure.message, /free lane is cooling down/)
+    assert.ok(thirdFailure.providerRetryAfterMs > 0)
+    assert.equal(requests.length, thirdBaseline)
+
+    const models = await adapter.listModels('opencode-zen-free')
+    assert.deepEqual(models.map((entry) => entry.id), ['deepseek-v4.1-flash-free', 'mimo-v2.6-flash-free'])
+    ctx.dispose()
+  })
+
   await check('pool refresh reports configured/usage state and resets on a removed credential', async () => {
     let clock = 11_000_000
     let fail = false

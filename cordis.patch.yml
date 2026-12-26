@@ -84,6 +84,15 @@
 #                        long (default 120000; 0/false disables).
 #   sessionIdMode: 'auto'|'session-id'|'opencode'  x-opencode-session value policy.
 #   userAgent: string     override the opencode/<channel>/<version>/<client> UA.
+#   fallbackModels: {freeId: goId}  optional Go-plan fallback map for free-tier
+#                        limits. When the free lane answers 429
+#                        FreeUsageLimitError (anonymous quota is per egress IP),
+#                        retry the mapped Go-plan model through the authenticated
+#                        Go endpoint and skip the limited lane until its
+#                        Retry-After window ends. Unmapped models stay hidden
+#                        while the lane is cooling. Fallback spends Go quota.
+#   fallbackBaseURL: string  override the Go endpoint used by fallbackModels
+#                        (default https://opencode.ai/inference/go/v1).
 #
 #   # ── OpenCode Go account pool (off until enabled with accounts) ──────────
 #   pool:

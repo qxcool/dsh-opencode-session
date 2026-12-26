@@ -194,6 +194,12 @@ separate catalogs**, so each advertises its own free models. Register both with
             baseURL: https://opencode.ai/inference/openai/v1
             anonymous: true
             modelsDevProviderKeys: [opencode]
+            # optional: free-limit fallback to the Go plan (spends Go quota)
+            fallbackModels:
+              deepseek-v4.1-flash-free: deepseek-v4.1-flash
+              mimo-v2.6-flash-free: mimo-v2.6-flash
+              hy4-flash-free: hy4-flash
+              iceman-free: iceman-contributor-free
 ```
 
 Every key accepted at the top level is also accepted per channel and overrides
@@ -205,6 +211,43 @@ per egress IP and can already be spent (it answers `429 FreeUsageLimitError`
 with a `retry-after`), while the Go lane is metered by your plan. Registering
 both does not double your quota; it only lets the selector show everything each
 lane actually serves.
+
+### When the anonymous free lane hits its limit
+
+The anonymous Zen lane's free quota is metered by the upstream per egress IP.
+When it is spent, the gateway answers `429` with `FreeUsageLimitError` /
+`Free usage limit reached` and a `Retry-After` of roughly an hour or more, even
+when an OpenCode Go API key is configured. That is an upstream quota wall, not
+a bad key or request shape; the anonymous lane cannot recover it locally.
+
+To keep selected free models usable, configure `fallbackModels` on the channel:
+
+```yaml
+          - route: opencode-zen-free
+            baseURL: https://opencode.ai/inference/openai/v1
+            anonymous: true
+            fallbackModels:
+              deepseek-v4.1-flash-free: deepseek-v4.1-flash
+              mimo-v2.6-flash-free: mimo-v2.6-flash
+              hy4-flash-free: hy4-flash
+              iceman-free: iceman-contributor-free
+```
+
+- On the first free-limit `429`, the adapter remembers the lane's reset window
+  (`Retry-After`, clamped to 1 minute … 24 hours) and retries the same request
+  against the authenticated Go endpoint
+  (`https://opencode.ai/inference/go/v1`, overridable with `fallbackBaseURL`)
+  using the mapped Go-plan model. When a pool is configured, the fallback
+  request draws from the same pool accounts and health/usage guards.
+- While the window lasts, mapped models go straight to the Go fallback without
+  touching the exhausted free lane, and unmapped free models are omitted from
+  the advertised catalog (a direct call returns a local `RATE_LIMIT` with the
+  remaining time). After the window the free lane is tried again.
+- **Fallback spends OpenCode Go quota** on the mapped model. Remove the mapping
+  if you want strictly free-only behavior and prefer to wait for the reset.
+  The authenticated Go lane (`opencode-free`) is separate and can also expose
+  plan-included free models such as `iceman-contributor-free`; those do not use
+  the anonymous egress-IP bucket.
 
 ## OpenCode Go account pool
 
@@ -353,6 +396,9 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
         # streamIdleTimeoutMs: 120000        # 0/false disables the idle timeout
         # sessionIdMode: auto                # 'auto' | 'session-id' | 'opencode'
         # userAgent: opencode/latest/2.0.26/cli
+        # fallbackModels:                    # free-limit fallback (spends Go quota)
+        #   deepseek-v4.1-flash-free: deepseek-v4.1-flash
+        # fallbackBaseURL: https://opencode.ai/inference/go/v1
         # ── OpenCode Go account pool (off until accounts exist) ──
         # pool:
         #   enabled: true
@@ -436,6 +482,13 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
   from it. Force `session-id` or `opencode` to override.
 - `userAgent` — override the OpenCode client User-Agent
   (`opencode/<channel>/<version>/<client>`, major version >= 2).
+- `fallbackModels` — optional map from an advertised free model id to a Go-plan
+  model id. Used only when the free lane answers a `FreeUsageLimitError` `429`:
+  the same request is retried through `fallbackBaseURL` with the mapped model,
+  and the limited lane is skipped until its reset window ends. This consumes
+  Go-plan quota. Must be set on the affected channel when `channels` is used.
+- `fallbackBaseURL` — authenticated endpoint for `fallbackModels`; defaults to
+  `https://opencode.ai/inference/go/v1`.
 
 To override configuration in a profile without editing the package, add a
 row with the same id in the profile's own `cordis.patch.yml` (it replaces the
@@ -536,6 +589,12 @@ hand-built calls), and unrelated fetches pass through untouched.
   stats are process-local, so restart clears them. Usage probing requires
   network access to the configured usage URL and one request per account per
   interval.
+- **Free-limit fallback** — the anonymous free lane's per-egress-IP quota is
+  controlled upstream; `fallbackModels` trades that wall for Go-plan usage on
+  the mapped model. The lane reset window and breaker are process-local. An
+  in-band SSE free-limit error after the stream started is not replayed; only a
+  pre-stream `429` triggers the fallback. Fallback requires either a resolvable
+  `apiKeyEnv` or pooled accounts.
 - **Attribution trade-off** — provider requests carry the OpenCode client
   User-Agent (required by the free-lane shape gate) rather than the standard
   harness User-Agent. Keep that in mind if you route other traffic through this
