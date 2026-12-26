@@ -6,7 +6,10 @@ Host plugin for OpenCode:
 - **Session header** — injects `x-opencode-session`, fixing `400 MissingSessionID`
   and keeping session affinity and prompt-cache routing stable.
 - **Free models** — built-in `opencode-free` and `opencode-zen-free` routes, with
-  mapped Go-plan fallback when the anonymous free quota is spent.
+  live `/models` + models.dev catalogs and mapped Go-plan fallback when the
+  anonymous free quota is spent.
+- **Model sync** — periodically reconciles the OpenCode Go `llm-pi-ai` model
+  list with upstream `/models`, adding new chat models and dropping retired ones.
 - **Multi-key pool** — rotates OpenCode Go API keys with cooldowns, proactive
   usage guards and same-request failover.
 - **Usage report** — `/opencode-pool` shows each key's health, reset window and
@@ -242,6 +245,36 @@ To keep selected free models usable, configure `fallbackModels` on the channel:
   plan-included free models such as `iceman-contributor-free`; those do not use
   the anonymous egress-IP bucket.
 
+### Automatic model updates
+
+Two layers keep model lists current without manual profile edits:
+
+1. **Built-in free routes** cache `GET /models` for 5 minutes and
+   `models.dev/api.json` for 24 hours, and a background pass refreshes each
+   registered free catalog every 5 minutes. Newly free models therefore appear
+   on the next selector refresh; price-only retirements drop out automatically.
+2. **OpenCode Go paid route** — enable `modelSync` to reconcile the configured
+   pi-ai provider (`llm-pi-ai` → `opencode-go`) with
+   `https://opencode.ai/inference/go/v1/models` every `intervalMs` (default 6 h,
+   plus once shortly after startup):
+
+```yaml
+    modelSync:
+      enabled: true
+      intervalMs: 21600000
+      provider: opencode-go
+      includeFree: true
+```
+
+   Sync keeps existing entries in their current picker order and preserves
+   their names and extra fields, updates capacities/modalities from upstream,
+   appends new chat models, and removes models the upstream no longer lists.
+   Embedding and decision models are not added to the chat picker. It writes
+   only `providers[provider].models` through DSH's `configEditor`, so other
+   providers and profile fields stay untouched. Without `configEditor`, a
+   missing credential, or an uneditable row the sync logs a warning and keeps
+   the existing list. It is off unless `modelSync` is configured.
+
 ## OpenCode Go account pool
 
 The plugin can maintain several OpenCode Go API keys as one resource pool and
@@ -370,6 +403,11 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
         mode: session-id                     # 'session-id' | 'uuid'
         debug: false
         debugFile: null                      # optional absolute path
+        # modelSync:                         # auto-sync OpenCode Go models
+        #   enabled: true
+        #   intervalMs: 21600000              # 6 hours
+        #   provider: opencode-go
+        #   includeFree: true
         # ── built-in free-model provider ──
         enabled: true                        # register the provider route
         route: opencode-free                 # provider route key
@@ -482,6 +520,13 @@ The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
   Go-plan quota. Must be set on the affected channel when `channels` is used.
 - `fallbackBaseURL` — authenticated endpoint for `fallbackModels`; defaults to
   `https://opencode.ai/inference/go/v1`.
+- `modelSync` — optional automatic model-list sync (off unless present; `true`
+  uses defaults). `intervalMs` sets the periodic refresh; `provider` selects
+  the pi-ai provider key (default `opencode-go`); `includeFree` (default
+  `true`) includes upstream free chat models in the paid route's list.
+  `entryId` (default `llm-pi-ai`) and `url` override the target profile row and
+  `/models` endpoint. Sync uses the target's `apiKeyEnv` credential (fallback
+  `OPENCODE_GO_API_KEY`).
 
 To override configuration in a profile without editing the package, add a
 row with the same id in the profile's own `cordis.patch.yml` (it replaces the
@@ -588,6 +633,14 @@ hand-built calls), and unrelated fetches pass through untouched.
   in-band SSE free-limit error after the stream started is not replayed; only a
   pre-stream `429` triggers the fallback. Fallback requires either a resolvable
   `apiKeyEnv` or pooled accounts.
+- **Model sync** — sync reads `/models` with the profile's Go credential and
+  needs the profile `configEditor`; a row overridden by the home patch or a
+  command-line overlay cannot be saved, and the existing list stays in place.
+  It updates only the target pi-ai provider's `models` list, not
+  `subagent-model-selection-settings.allowedModels` or custom fallback maps.
+  New upstream model ids receive text/image modalities and capacities from
+  `/models`; thinking ladders are only as rich as pi-ai's installed catalog
+  and the profile's fields.
 - **Attribution trade-off** — provider requests carry the OpenCode client
   User-Agent (required by the free-lane shape gate) rather than the standard
   harness User-Agent. Keep that in mind if you route other traffic through this

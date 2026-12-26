@@ -26,6 +26,20 @@
 #   debugFile: path      optional: append one JSON line per streamed call that
 #                        receives the header to the given file (handy when the
 #                        process console is not visible).
+#   modelSync:           optional automatic OpenCode Go model-list sync (off
+#                        unless present; true = defaults). Every intervalMs
+#                        (default 6h), fetch the target provider's /models with
+#                        its apiKeyEnv credential and reconcile
+#                        providers[provider].models through configEditor:
+#                        preserve existing order/names/extra fields, append new
+#                        chat models, drop retired ids.
+#     enabled: true|false
+#     intervalMs: 21600000   refresh interval; also runs shortly after startup.
+#     provider: opencode-go  pi-ai provider key inside llm-pi-ai.
+#     includeFree: true      include upstream free chat models in that list.
+#     entryId: llm-pi-ai     target profile row (default).
+#     url: https://opencode.ai/inference/go/v1/models
+#     apiKeyEnv: OPENCODE_GO_API_KEY   credential ref override.
 #
 #   # ── built-in free-model provider ────────────────────────────────────────
 #   enabled: true|false  register the built-in provider (default true).
