@@ -31,11 +31,11 @@ const upstream = {
       capabilities: { tools: { supported: true } },
     },
     {
-      id: 'new-reasoner',
-      name: 'New Reasoner',
+      id: 'glm-5.4',
+      name: 'GLM-5.4',
       type: 'chat',
-      modalities: { input: ['text'], output: ['text'] },
-      limit: { context: 262_144, output: 65_536 },
+      modalities: { input: ['text', 'image'], output: ['text'] },
+      limit: { context: 1_000_000, output: 131_072 },
       capabilities: { tools: { supported: true } },
     },
     {
@@ -44,6 +44,14 @@ const upstream = {
       type: 'chat',
       modalities: { input: ['text'], output: ['text'] },
       limit: { context: 1_048_576, output: 131_072 },
+      capabilities: { tools: { supported: true } },
+    },
+    {
+      id: 'muse-ember-1.1',
+      name: 'Muse Ember 1.1',
+      type: 'chat',
+      modalities: { input: ['text', 'image'], output: ['text'] },
+      limit: { context: 1_048_576, output: 270_000 },
       capabilities: { tools: { supported: true } },
     },
     { id: 'jev-1.14', name: 'Jev Decision', type: 'decision', modalities: { output: ['decision'] } },
@@ -112,7 +120,7 @@ try {
     const next = buildSyncedModels(upstream, existing)
     assert.deepEqual(next.map((entry) => entry.id), [
       'deepseek-v4.1-flash',
-      'new-reasoner',
+      'glm-5.4',
       'iceman-contributor-free',
     ])
     assert.equal(next[0].name, 'DeepSeek V4.1 Flash')
@@ -121,14 +129,14 @@ try {
     assert.deepEqual(next[0].input, ['text', 'image'])
     assert.equal(next[0].customField, 'keep-me')
     assert.deepEqual(next[1], {
-      id: 'new-reasoner',
-      name: 'New Reasoner',
-      contextWindow: 262_144,
-      maxTokens: 65_536,
-      input: ['text'],
+      id: 'glm-5.4',
+      name: 'GLM-5.4',
+      contextWindow: 1_000_000,
+      maxTokens: 131_072,
+      input: ['text', 'image'],
     })
     const withoutFree = buildSyncedModels(upstream, existing, { includeFree: false })
-    assert.deepEqual(withoutFree.map((entry) => entry.id), ['deepseek-v4.1-flash', 'new-reasoner'])
+    assert.deepEqual(withoutFree.map((entry) => entry.id), ['deepseek-v4.1-flash', 'glm-5.4'])
     assert.equal(buildSyncedModels({ data: [] }, existing), undefined)
     assert.equal(buildSyncedModels({ data: [{ id: 'x', type: 'embedding' }] }, existing), undefined)
   })
@@ -173,7 +181,7 @@ try {
     })
     assert.equal(result.status, 'updated')
     assert.equal(result.count, 3)
-    assert.deepEqual(result.added.sort(), ['iceman-contributor-free', 'new-reasoner'])
+    assert.deepEqual(result.added.sort(), ['glm-5.4', 'iceman-contributor-free'])
     assert.deepEqual(result.removed, ['retired-model'])
     assert.equal(editor.edits, 1)
     assert.deepEqual(seen, [{ url: 'https://opencode.ai/inference/go/v1/models', authorization: 'Bearer key-main' }])
@@ -182,7 +190,7 @@ try {
     assert.equal(editor.config.providers['opencode-go'].displayName, 'OpenCode GO')
     assert.deepEqual(editor.config.providers['opencode-go'].models.map((entry) => entry.id), [
       'deepseek-v4.1-flash',
-      'new-reasoner',
+      'glm-5.4',
       'iceman-contributor-free',
     ])
 
@@ -200,6 +208,14 @@ try {
     const changed = {
       data: [
         upstream.data[0],
+        {
+          id: 'kimi-k3.1-pro',
+          name: 'Kimi K3.1 Pro',
+          type: 'chat',
+          modalities: { input: ['text', 'image'], output: ['text'] },
+          limit: { context: 1_048_576, output: 1_048_576 },
+          capabilities: { tools: { supported: true } },
+        },
         {
           id: 'future-model',
           name: 'Future Model',
@@ -219,12 +235,12 @@ try {
       logger,
     })
     assert.equal(third.status, 'updated')
-    assert.deepEqual(third.added, ['future-model'])
-    assert.deepEqual(third.removed.sort(), ['iceman-contributor-free', 'new-reasoner'])
+    assert.deepEqual(third.added, ['kimi-k3.1-pro'])
+    assert.deepEqual(third.removed.sort(), ['glm-5.4', 'iceman-contributor-free'])
     assert.equal(editor.edits, 2)
     assert.deepEqual(editor.config.providers['opencode-go'].models.map((entry) => entry.id), [
       'deepseek-v4.1-flash',
-      'future-model',
+      'kimi-k3.1-pro',
     ])
   })
 

@@ -268,9 +268,14 @@ Two layers keep model lists current without manual profile edits:
 
    Sync keeps existing entries in their current picker order and preserves
    their names and extra fields, updates capacities/modalities from upstream,
-   appends new chat models, and removes models the upstream no longer lists.
-   Embedding and decision models are not added to the chat picker. It writes
-   only `providers[provider].models` through DSH's `configEditor`, so other
+   appends new catalog-known chat models, and removes models the upstream no
+   longer lists. Embedding and decision models are not added to the chat
+   picker. Only ids described by pi-ai's installed `opencode-go` catalog are
+   written: a profile model entry cannot declare its own protocol, so a model
+   newer than the installed pi-ai catalog would be rejected on this
+   multi-protocol route. Sync skips those until pi-ai/DSH updates its catalog
+   (then refresh the snapshot in `lib/models.js`). It writes only
+   `providers[provider].models` through DSH's `configEditor`, so other
    providers and profile fields stay untouched. Without `configEditor`, a
    missing credential, or an uneditable row the sync logs a warning and keeps
    the existing list. It is off unless `modelSync` is configured.
@@ -640,7 +645,8 @@ hand-built calls), and unrelated fetches pass through untouched.
   `subagent-model-selection-settings.allowedModels` or custom fallback maps.
   New upstream model ids receive text/image modalities and capacities from
   `/models`; thinking ladders are only as rich as pi-ai's installed catalog
-  and the profile's fields.
+  and the profile's fields. Models absent from the installed pi-ai catalog are
+  skipped (as above).
 - **Attribution trade-off** — provider requests carry the OpenCode client
   User-Agent (required by the free-lane shape gate) rather than the standard
   harness User-Agent. Keep that in mind if you route other traffic through this
