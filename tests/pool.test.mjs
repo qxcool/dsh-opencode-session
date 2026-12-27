@@ -273,6 +273,25 @@ try {
     assert.deepEqual(picked.map((account) => account.id), ['MAIN', 'BACKUP', 'MAIN', 'BACKUP'])
   })
 
+  await check('concurrent requests for one sticky session share a single credential resolution', async () => {
+    const secrets = { MAIN: 'k1', BACKUP: 'k2' }
+    let resolutions = 0
+    const pool = createOpenCodeGoPool({ accounts: ['MAIN', 'BACKUP'] }, {
+      getSecret: async (ref) => {
+        resolutions += 1
+        await Promise.resolve()
+        return secrets[ref]
+      },
+    })
+    assert.equal((await pool.acquire('shared-session')).id, 'MAIN')
+    const afterWarm = resolutions
+    const picked = await Promise.all(Array.from({ length: 64 }, () => pool.acquire('shared-session')))
+    assert.ok(picked.every((account) => account && account.id === 'MAIN'))
+    assert.equal(resolutions - afterWarm, 1, 'the mapped hot path must single-flight credential resolution')
+    assert.equal(pool.snapshot().accounts[0].attempts, 65)
+    assert.equal(pool.snapshot().accounts[1].attempts, 0)
+  })
+
   await check('stickySessions: false rotates every request even within one session', async () => {
     const secrets = { MAIN: 'k1', BACKUP: 'k2' }
     const pool = createOpenCodeGoPool({
@@ -419,12 +438,18 @@ try {
     // At the next interval main reports a lower usage again: guard releases it.
     mainMonthly = 12
     clock += 30_001
-    assert.equal((await pool.acquire('usage-session-3')).id, 'MAIN')
+    // Stale-while-revalidate: the expired reading still protects this request
+    // (main is cooled by its cached 96%), without blocking for the probe.
+    assert.equal((await pool.acquire('usage-session-3')).id, 'BACKUP')
+    // refresh() joins the background probe kicked off above and applies it.
+    await pool.refresh()
     assert.equal(calls, 4)
     snap = pool.snapshot()
     assert.equal(snap.accounts[0].cooling, false)
     assert.equal(snap.accounts[0].cooldownCode, undefined)
     assert.equal(snap.accounts[0].usage.monthly.percent, 12)
+    assert.equal((await pool.acquire('usage-session-4')).id, 'MAIN')
+    assert.equal(calls, 4)
   })
 
   await check('usage status rate-limited and multiple breached meters use the latest reset', async () => {
@@ -470,8 +495,155 @@ try {
     assert.equal((await pool.acquire('s2')).id, 'MAIN')
     assert.equal(calls, 2)
     clock += 50_001
-    await pool.acquire('s3')
+    assert.equal((await pool.acquire('s3')).id, 'MAIN')
+    await pool.refresh()
     assert.equal(calls, 4)
+  })
+
+  await check('stale usage is served immediately while a slow background refresh is in flight', async () => {
+    let clock = 11_000_000
+    let phase = 1
+    let calls = 0
+    let releaseProbe
+    let signalProbeStarted
+    const gate = new Promise((resolve) => { releaseProbe = resolve })
+    const started = new Promise((resolve) => { signalProbeStarted = resolve })
+    const response = (mainPercent) => new Response(JSON.stringify({
+      usage: {
+        rolling: { status: 'ok', percent: 10, resetsAt: new Date(clock + 3_600_000).toISOString() },
+        weekly: { status: 'ok', percent: 20, resetsAt: new Date(clock + 172_800_000).toISOString() },
+        monthly: { status: 'ok', percent: mainPercent, resetsAt: new Date(clock + 86_400_000).toISOString() },
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })
+    const fetchImpl = async (_url, init) => {
+      calls += 1
+      if (phase === 1) return response(init.headers.authorization === 'Bearer key-main' ? 96 : 12)
+      signalProbeStarted()
+      await gate
+      return response(12)
+    }
+    const pool = createOpenCodeGoPool({
+      strategy: 'fill-first',
+      accounts: ['MAIN', 'BACKUP'],
+      usageProbe: { url: 'https://usage.test/zen/go/v1/usage', intervalMs: 60_000, thresholdPercent: 90 },
+    }, {
+      getSecret: async (ref) => ({ MAIN: 'key-main', BACKUP: 'key-backup' })[ref],
+      fetchImpl,
+      now: () => clock,
+    })
+    try {
+      // Cold start probes once and learns that MAIN is over the threshold.
+      assert.equal((await pool.acquire('warm')).id, 'BACKUP')
+      assert.equal(calls, 2)
+      phase = 2
+      clock += 60_001
+
+      // The expired reading still protects this request, but the request must
+      // not wait for the gated background probe to finish.
+      let timedOut = false
+      const timeout = new Promise((resolve) => {
+        setTimeout(() => { timedOut = true; resolve(undefined) }, 100)
+      })
+      const acquired = await Promise.race([pool.acquire('stale-request'), timeout])
+      if (timedOut) releaseProbe()
+      assert.equal(timedOut, false, 'a request waited for the stale usage probe')
+      assert.equal(acquired.id, 'BACKUP')
+      await Promise.race([
+        started,
+        new Promise((_, reject) => { setTimeout(() => reject(new Error('background probe never started')), 100) }),
+      ])
+      assert.equal(pool.snapshot().accounts[0].cooling, true)
+
+      releaseProbe()
+      await pool.refresh()
+      const snap = pool.snapshot()
+      assert.equal(calls, 4, 'the background probe is shared, never duplicated')
+      assert.equal(snap.accounts[0].usage.monthly.percent, 12)
+      assert.equal(snap.accounts[0].cooling, false)
+      assert.equal((await pool.acquire('after-refresh')).id, 'MAIN')
+    } finally {
+      releaseProbe()
+      pool.dispose()
+    }
+  })
+
+  await check('startAutoRefresh warms, refreshes on its interval, and dispose stops the timer', async () => {
+    const clock = 13_000_000
+    let calls = 0
+    const fetchImpl = async () => {
+      calls += 1
+      return new Response(JSON.stringify({
+        usage: {
+          rolling: { status: 'ok', percent: 5, resetsAt: new Date(clock + 3_600_000).toISOString() },
+          weekly: { status: 'ok', percent: 15, resetsAt: new Date(clock + 172_800_000).toISOString() },
+          monthly: { status: 'ok', percent: 25, resetsAt: new Date(clock + 86_400_000).toISOString() },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const pool = createOpenCodeGoPool({
+      accounts: ['MAIN', 'BACKUP'],
+      usageProbe: { enabled: true, intervalMs: 25, thresholdPercent: 90 },
+    }, {
+      getSecret: async (ref) => ({ MAIN: 'key-main', BACKUP: 'key-backup' })[ref],
+      fetchImpl,
+      now: () => clock,
+    })
+    const waitUntil = async (predicate, label) => {
+      const deadline = Date.now() + 1000
+      while (!predicate()) {
+        if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    }
+    const stop = pool.startAutoRefresh()
+    assert.equal(pool.startAutoRefresh(), stop, 'a second start reuses the active timer')
+    await waitUntil(() => calls >= 2, 'initial usage warm-up')
+    assert.equal(pool.snapshot().accounts[0].usage.monthly.percent, 25)
+    await waitUntil(() => calls >= 4, 'periodic usage refresh')
+    stop()
+    const stoppedAt = calls
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.equal(calls, stoppedAt, 'dispose must stop further probes')
+    pool.dispose()
+  })
+
+  await check('a credential rotation during a usage probe cancels the old probe and cannot poison the new key', async () => {
+    const clock = 15_000_000
+    const secrets = { MAIN: 'key-old' }
+    let calls = 0
+    const fetchImpl = async (_url, init) => {
+      calls += 1
+      if (init.headers.authorization === 'Bearer key-old') {
+        return new Promise((_resolve, reject) => {
+          const abort = () => reject(new DOMException('aborted', 'AbortError'))
+          if (init.signal.aborted) abort()
+          else init.signal.addEventListener('abort', abort, { once: true })
+        })
+      }
+      return new Response(JSON.stringify({
+        usage: { monthly: { status: 'ok', percent: 50, resetsAt: new Date(clock + 86_400_000).toISOString() } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    const pool = createOpenCodeGoPool({
+      accounts: ['MAIN'],
+      usageProbe: { enabled: true, intervalMs: 60_000, thresholdPercent: 90 },
+    }, {
+      getSecret: async (ref) => secrets[ref],
+      fetchImpl,
+      now: () => clock,
+    })
+    const waiting = pool.acquire('old-request')
+    // Let the old-key probe start and register as the in-flight promise.
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    secrets.MAIN = 'key-new'
+    await pool.refresh()
+    const snap = pool.snapshot()
+    assert.equal(snap.accounts[0].usage.monthly.percent, 50)
+    assert.equal(snap.accounts[0].usageErrorAt, undefined)
+    const picked = await waiting
+    assert.equal(picked.id, 'MAIN')
+    assert.equal(picked.key, 'key-new')
+    assert.equal(calls, 2, 'one cancelled old-key probe and one new-key probe')
   })
 
   await check('fetchWithPool only retries pre-stream account failures with a replayable body', async () => {

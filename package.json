@@ -1,19 +1,21 @@
 {
   "name": "dsh-opencode-session",
-  "version": "0.7.3",
-  "description": "DeepSeek Harness plugin: OpenCode session header, auto-updated free/Go models, multi-key pooling, usage report, and limit fallback.",
+  "version": "0.8.2",
+  "description": "DeepSeek Harness plugin: OpenCode session header, auto-updated free/Go models, multi-key pooling with a management page, usage report, and limit fallback.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
     "./adapter": "./lib/adapter.js",
     "./pool": "./lib/pool.js",
+    "./client": "./client.js",
     "./icon": "./icon.svg",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "lib",
+    "client.js",
     "cordis.patch.yml",
     "README.md",
     "icon.svg",
@@ -24,7 +26,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node tests/test.mjs && node tests/adapter.test.mjs && node tests/pool.test.mjs && node tests/models.test.mjs",
+    "test": "node tests/test.mjs && node tests/adapter.test.mjs && node tests/pool.test.mjs && node tests/models.test.mjs && node tests/admin.test.mjs && node tests/client.test.mjs",
+    "bench:hotpath": "node benchmarks/hotpath.mjs",
     "prepublishOnly": "npm test"
   },
   "keywords": [
@@ -67,13 +70,22 @@
   "dshhub": {
     "schemaVersion": 1,
     "displayName": "dsh-opencode-session",
-    "summary": "注入 OpenCode 会话头，内置自动更新的免费/Go 模型、多 Key 账号池、用量查看与限额回退。",
-    "categories": ["模型", "兼容性", "用量"],
-    "surfaces": ["host"]
+    "summary": "注入 OpenCode 会话头，内置自动更新的免费/Go 模型、多 Key 账号池，并在插件页直接维护密钥、设置与用量。",
+    "categories": ["模型", "兼容性", "用量", "Web UI"],
+    "surfaces": ["host", "web"]
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
     }
   }
 }

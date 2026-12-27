@@ -6,7 +6,9 @@
 #   2. registers a built-in OpenCode free-model LLM provider route so the free
 #      models appear in the model selector without editing the profile;
 #   3. optionally pools multiple OpenCode Go API keys across paid routes and
-#      the authenticated free-model lane, and exposes `/opencode-pool` status.
+#      the authenticated free-model lane, and exposes `/opencode-pool` status;
+#   4. on Web profiles, serves the management page on the plugin's own page in
+#      Plugins (account/key maintenance, pool settings and usage overview).
 #
 # Configuration (row `config`, all optional):
 #   providers: [string]  provider route keys to attach the header to.
@@ -123,9 +125,12 @@
 #     usageProbe:            optional proactive quota guard, off unless present.
 #       enabled: true|false
 #       url: https://opencode.ai/zen/go/v1/usage
-#       intervalMs: 60000    cache/probe interval per account.
+#       intervalMs: 60000    cache and background-refresh interval per account.
 #       thresholdPercent: 95 cool an account when a meter reaches this percent.
 #       timeoutMs: 5000      probe timeout; a failed probe never blocks traffic.
+#                            The pool warms at startup and refreshes on a timer;
+#                            model requests read cached meters after the first
+#                            reading (stale-while-revalidate, never blocking).
 #                            Uses rolling/weekly/monthly percent, status and
 #                            resetsAt; a rate-limited status or >= threshold
 #                            cools the account until the latest breached reset

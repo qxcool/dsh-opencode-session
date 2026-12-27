@@ -12,14 +12,18 @@ Host plugin for OpenCode:
   list with upstream `/models`, adding new chat models and dropping retired ones.
 - **Multi-key pool** — rotates OpenCode Go API keys with cooldowns, proactive
   usage guards and same-request failover.
-- **Usage report** — `/opencode-pool` shows each key's health, reset window and
-  rolling / weekly / monthly usage.
+- **Management page** — **Plugins → Installed plugins → dsh-opencode-session**
+  has an interactive **Account pool settings & maintenance** panel: add or
+  remove accounts, set/update/clear any account's key (including the backup),
+  edit pool settings, and read each key's health and rolling / weekly /
+  monthly usage. `/opencode-pool` remains the in-chat text report.
 
 ![OpenCode model selector, account pool, and usage report](docs/preview.svg)
 
 The plugin page shows this illustration with the title and capability summary
-above; configuration lives in the profile plugin row, while the live account
-report is always available from `/opencode-pool` in chat.
+above, followed by the live management panel described below. Configuration is
+still stored in the profile plugin row, and `/opencode-pool` remains available
+in chat.
 
 ## Why
 
@@ -340,16 +344,23 @@ stream loop.
   `fill-first` always uses the earliest configured healthy account and moves to
   the next only while it is cooling.
 - `usageProbe` — optional proactive quota guard, enabled by default only when
-  this block (or `true`) is present. Before choosing an account, the pool reads
-  the official `GET https://opencode.ai/zen/go/v1/usage` endpoint for each
-  account, cached for `intervalMs` (default 60 s; `timeoutMs` default 5 s). The
-  response's `rolling`, `weekly` and `monthly` meters already report `percent`,
-  `status` and `resetsAt`. An account is cooled until the latest reset among its
-  breached meters when any meter is `rate-limited` (`USAGE_LIMITED`) or reaches
-  `thresholdPercent` (default 95, `USAGE_THRESHOLD`). A later probe that shows
-  the account underneath the threshold releases that guard. A failed probe logs
-  a warning, does not block traffic, keeps any previous reading, and is retried
-  after one interval. The probe uses the raw fetch, so it is not session-patched.
+  this block (or `true`) is present. The pool warms the official
+  `GET https://opencode.ai/zen/go/v1/usage` endpoint for each account when it
+  activates and refreshes it on a background timer every `intervalMs` (default
+  60 s; `timeoutMs` default 5 s). The response's `rolling`, `weekly` and
+  `monthly` meters already report `percent`, `status` and `resetsAt`. An
+  account is cooled until the latest reset among its breached meters when any
+  meter is `rate-limited` (`USAGE_LIMITED`) or reaches `thresholdPercent`
+  (default 95, `USAGE_THRESHOLD`). A later probe that shows the account
+  underneath the threshold releases that guard. Only the first-ever reading
+  for an account waits during selection, so a freshly configured key is
+  guarded immediately; after that an expired reading is served from cache
+  (stale-while-revalidate) while one background probe refreshes it. Model
+  requests therefore never wait for the usage endpoint's latency or timeout
+  again. A failed probe logs a warning, does not block traffic, keeps any
+  previous reading, and is retried after one interval. A probe overlapping a
+  credential rotation is aborted and its old-key result discarded. The probe
+  uses the raw fetch, so it is not session-patched.
 - Cooldowns — HTTP `429` cools as `RATE_LIMIT`, `402` as `QUOTA`, and a
   credential-level `401`/`403` as `AUTH`. A provider `retry-after` wins; the
   fallback defaults above are clamped to 1 minute … 24 hours. A model-level
@@ -406,6 +417,55 @@ is listed as unconfigured and skipped. This command complements the existing
 configured credential, while `/opencode-pool` reports every pooled account,
 which is what you need when requests rotate between keys.
 
+### Configuring and maintaining keys in the plugin page
+
+Open **Plugins → Installed plugins → dsh-opencode-session** (in Chinese,
+**插件 → 已安装插件 → OpenCode 模型、会话头与账号池**). Below the guide and
+illustration, the **Account pool settings & maintenance** panel shows:
+
+- **Accounts & keys** — one card per configured account with its credential
+  reference, availability (available / cooling down / missing key), cooldown
+  reason and recovery time, request / success / failure counters, last used
+  time, and the official rolling, weekly and monthly used percentages with
+  their reset times. A key from the credential store is shown only as the
+  provider's masked preview; environment-sourced keys show their source and
+  no value.
+- **Set / update key** — on the backup (`backup`, `OPENCODE_GO_API_KEY_2`) or
+  any other account row, choose **Set key** or **Update key**, paste the API
+  key into the write-only password field and save. The value is written with
+  `ctx.credentials.set()` to the DSH credential store, never to plugin
+  configuration, and is never returned to the browser. The next model request
+  resolves it immediately; rotating a key resets that account's cooldown and
+  cached usage. **Clear key** unsets the stored value (an environment or
+  `.env` fallback keeps applying if present).
+- **Add / remove account** — **Add account** takes an account id, a credential
+  reference (defaults to the next unused `OPENCODE_GO_API_KEY_<n>`) and an
+  optional key to save immediately. **Remove account** removes the account from
+  `pool.accounts`; when the key is stored, the confirmation can also delete it
+  from the credential store. A credential reference shared by another account
+  is never deleted.
+- **Pool settings** — enable/disable the pool, choose `round-robin` or
+  `fill-first`, toggle sticky sessions, enable or disable proactive usage
+  probing, adjust its threshold / interval / timeout, and tune the 429, 402
+  and 401/403 cooldown fallbacks. Saving validates the values, writes through
+  `configEditor.edit()` to this row only, then reloads the plugin
+  configuration; all other rows, channels, header rules and provider routes
+  are preserved.
+- **Refresh usage** — probes every configured account immediately and updates
+  the meters; the page also polls cached status while open and refreshes
+  stale usage on its normal interval. Request counters are process-local and
+  reset on restart; quota percentages come from the official usage endpoint.
+
+The panel talks only to same-origin, loopback-fenced routes under
+`/api/dsh-opencode-session/` registered on the optional Host `webServer`, so a
+profile without the Web client keeps working unchanged. If the DSH credential
+store reports its writer lock as busy, the page shows a retryable error
+instead of claiming the key was saved. DSH serializes credential writes with
+`$DSH_HOME/.credentials.yaml.lock`; if saving keeps failing, close other DSH
+processes and retry, and remove a leftover lock file only after DSH is fully
+closed and no writer is active (an empty lock from an interrupted process is
+not taken over automatically).
+
 The route's own provider credential (for example `opencode-go`'s configured
 `OPENCODE_GO_API_KEY`) must still resolve once so the built-in adapter reaches
 the fetch bridge; the pool then overrides the key per request. Keep that
@@ -416,7 +476,9 @@ pooled.
 
 ## Configuration
 
-The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional:
+The plugin row lives in the bundle's `cordis.patch.yml`; all keys are optional.
+The pool settings and accounts can also be edited from the management page
+above; this YAML remains the complete reference:
 
 ```yaml
 - insert:
@@ -567,8 +629,14 @@ whole `config`, so restate every key).
    carries the header — an existing value always wins).
    When `pool` is configured for the call's route, the same bridge also picks a
    healthy account, overrides `Authorization`, and applies the cooldown/failover
-   rules above. With `usageProbe` enabled it refreshes the cached Go usage
-   meters before selection, using the raw fetch rather than the patched bridge.
+   rules above. With `usageProbe` enabled, it warms the Go usage meters at
+   startup, then keeps them fresh on a background timer; model-request
+   selection reads only the cached meters after the first reading per account
+   and never waits for the usage endpoint. Probes use the raw fetch rather
+   than the patched bridge. Concurrent requests share one in-flight credential
+   resolution, and a conversation already pinned to a healthy account takes a
+   fast path that skips the global rotation queue (the account is re-checked
+   for health and affinity after resolution).
    Built-in free lanes are excluded from this fetch bridge: the authenticated
    Go free adapter selects pool accounts itself so its `x-opencode-project` and
    authorization stay tied to the same key, while the anonymous Zen lane stays
@@ -651,7 +719,10 @@ hand-built calls), and unrelated fetches pass through untouched.
   fetches keep using the route's original key. Pool health, usage cache and
   stats are process-local, so restart clears them. Usage probing requires
   network access to the configured usage URL and one request per account per
-  interval.
+  interval. After the first reading, an expired cached reading is served
+  stale-while-revalidate: a request selected before the background refresh
+  lands can still use an account whose new reading crosses the threshold; the
+  next selection sees the refreshed guard.
 - **Free-limit fallback** — the anonymous free lane's per-egress-IP quota is
   controlled upstream; `fallbackModels` trades that wall for Go-plan usage on
   the mapped model. The lane reset window and breaker are process-local. An
@@ -688,7 +759,10 @@ hand-built calls), and unrelated fetches pass through untouched.
 ```sh
 node --check lib/index.js
 node --check lib/adapter.js
-npm test        # existing header tests + adapter tests (local fake HTTP/SSE server)
+node --check lib/admin.js
+node --check client.js
+npm test        # header, adapter, pool, model sync, admin API and client registration tests
+npm run bench:hotpath   # account-pool hot-path microbenchmark (fresh / stale / burst)
 ```
 
 ## Publishing (for maintainers)
@@ -699,7 +773,7 @@ automatically via `prepublishOnly`.
 ```sh
 npm login                       # once, with your npm account
 npm pack --dry-run              # preview exactly what lands in the tarball
-npm publish                     # files = lib/, cordis.patch.yml, README.md, locale/
+npm publish                     # files = lib/, client.js, cordis.patch.yml, README.md, locale/, docs/, icon.svg
 ```
 
 ## License
